@@ -27,6 +27,26 @@ pub const PROP: u64 = 6
 
 pub fn entry_len(props: u64) -> u64 { ENTRY + props * 32 }
 
+/// Index entries up to byte `end` (from where the previous era ended) were written when the database
+/// had only `props` properties. Later ones have all of them.
+@derive(Copy) pub struct Era { end: u64, props: u64 }
+
+/// The entries of index.pak as if every block had all `props` properties. A block from before a
+/// property was added gets a column of zeros for it, which takes no data.
+pub fn widen(index: [u8], eras: [Era], props: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(index.len() + index.len() / 4)
+    let at: u64 = 0
+    for e in eras {
+        while at < e.end {
+            out.push_bytes(index[at..at + entry_len(e.props)])
+            for _ in 0..(props - e.props) * 4 { out.push_u64_le(0) }
+            at = at + entry_len(e.props)
+        }
+    }
+    out.push_bytes(index[at..])
+    out
+}
+
 /// Where column `c`'s four fields start in an entry. The properties come after the checksum.
 @inline(always) priv fn field_at(c: u64) -> u64 { if c < PROP { 56 + c * 32 } else { 64 + c * 32 } }
 

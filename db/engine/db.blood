@@ -43,6 +43,7 @@ pub struct Db {
     /// IDs of the rows in `mem`, as they will be added to ids.pak.
     new_ids: std.bytes.Bytes,
     dict: Dict,
+    past: Past,
     /// Texts that only the current log has, as they will be added to dict.pak, and those that the next
     /// record must bring.
     new_texts: std.bytes.Bytes,
@@ -55,6 +56,10 @@ pub struct Db {
     /// Set by a failed write. What reached the disk is then unknown, so only reopening is safe.
     broken: bool,
 }
+
+/// How the properties came about: the database was created with the `first` ones, and blocks written
+/// before the last were added are described by `eras`.
+pub struct Past { first: u64, eras: Vec<Era> }
 
 pub fn empty_chunk() -> Chunk {
     Chunk {
@@ -90,7 +95,7 @@ priv const NOTHING: Packs = Packs { data_len: 0, index_len: 0, index_crc: 0, ids
 priv fn new_db(dir: str, seal_rows: u64) -> Db {
     Db {
         dir: dir.clone(), mem: empty_chunk(), sealed: 0, sealing: 0, epoch: 1,
-        packs: NOTHING, dict: Dict.new(Vec.new<str>()), new_texts: std.bytes.Bytes.new(), unlogged: std.bytes.Bytes.new(),
+        packs: NOTHING, dict: Dict.new(Vec.new<str>()), past: Past { first: 0, eras: Vec.new<Era>() }, new_texts: std.bytes.Bytes.new(), unlogged: std.bytes.Bytes.new(),
         new_ids: std.bytes.Bytes.new(), recent: Set.new<BatchId>(), older: Set.new<BatchId>(),
         wal_len: 0, seal_rows, broken: false,
     }
@@ -152,15 +157,18 @@ priv fn trim(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError, 
 
 // The manifest is the magic number, the epoch, the fields of `Packs` and a crc32c, 8 bytes each. One
 // with properties has another magic number, the dictionary's length and checksum after those of
-// ids.pak, and then the number of properties and each one's name, 32 bytes wide.
+// ids.pak, and then the number of properties and each one's name, 32 bytes wide. If some were added
+// later, it has a third magic number and ends with `Past`: `first`, the number of eras, and each one.
 priv const MANIFEST_MAGIC: u64 = 0x324d_4f4f_4c42_4144
 priv const MANIFEST_PROPS: u64 = 0x334d_4f4f_4c42_4144
+priv const MANIFEST_PAST: u64 = 0x344d_4f4f_4c42_4144
 priv const MANIFEST_LEN: u64 = 64
 priv const NAME_LEN: u64 = 32
 
-priv fn write_manifest(dir: str, epoch: u64, p: Packs, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_manifest(dir: str, epoch: u64, p: Packs, names: [str], past: Past) needs { std.sys.Fs } fails { std.sys.IoError } {
     let b = std.bytes.Bytes.new()
-    b.push_u64_le(if names.len() == 0 { MANIFEST_MAGIC } else { MANIFEST_PROPS })
+    let grown = past.first < names.len()
+    b.push_u64_le(if names.len() == 0 { MANIFEST_MAGIC } else if grown { MANIFEST_PAST } else { MANIFEST_PROPS })
     b.push_u64_le(epoch)
     b.push_u64_le(p.data_len)
     b.push_u64_le(p.index_len)
@@ -173,14 +181,19 @@ priv fn write_manifest(dir: str, epoch: u64, p: Packs, names: [str]) needs { std
         b.push_u64_le(names.len())
         for s in names { b.push_str(s); for _ in s.len()..NAME_LEN { b.push_byte(0) } }
     }
+    if grown {
+        b.push_u64_le(past.first)
+        b.push_u64_le(past.eras.len())
+        for e in past.eras { b.push_u64_le(e.end); b.push_u64_le(e.props) }
+    }
     b.push_u64_le(std.hash.crc32c(b).to_u64())
     put("${dir}/MANIFEST.next", std.sys.OpenHow.Truncate, b)?
     std.sys.Fs.rename("${dir}/MANIFEST.next", "${dir}/MANIFEST")?
     sync_dir(dir)?
 }
 
-/// Reads what `write_manifest` wrote: the epoch, the files and the names of the properties.
-priv fn parse_manifest(m: [u8]) -> Option<(u64, Packs, Vec<str>)> {
+/// Reads what `write_manifest` wrote: the epoch, the files, and the properties' names and past.
+priv fn parse_manifest(m: [u8]) -> Option<(u64, Packs, Vec<str>, Past)> {
     if m.len() < MANIFEST_LEN || m.len() % 8 != 0 { return .None }
     if std.hash.crc32c(m[0..m.len() - 8]).to_u64() != std.bytes.load_u64_le(m, m.len() - 8) { return .None }
     let p = Packs {
@@ -189,29 +202,65 @@ priv fn parse_manifest(m: [u8]) -> Option<(u64, Packs, Vec<str>)> {
         ids_crc: std.bytes.load_u64_le(m, 48).to_u32(), dict_len: 0, dict_crc: 0,
     }
     let names = Vec.new<str>()
+    let past = Past { first: 0, eras: Vec.new<Era>() }
     let magic = std.bytes.load_u64_le(m, 0)
-    if magic == MANIFEST_MAGIC { return if m.len() == MANIFEST_LEN { .Some((std.bytes.load_u64_le(m, 8), p, names)) } else { .None } }
-    if magic != MANIFEST_PROPS || m.len() < 88 { return .None }
+    if magic == MANIFEST_MAGIC { return if m.len() == MANIFEST_LEN { .Some((std.bytes.load_u64_le(m, 8), p, names, past)) } else { .None } }
+    if magic != MANIFEST_PROPS && magic != MANIFEST_PAST || m.len() < 88 { return .None }
     p.dict_len = std.bytes.load_u64_le(m, 56)
     p.dict_crc = std.bytes.load_u64_le(m, 64).to_u32()
     let n = std.bytes.load_u64_le(m, 72)
-    if n > MAX_PROPS || m.len() != 88 + n * NAME_LEN { return .None }
+    if n > MAX_PROPS || m.len() < 88 + n * NAME_LEN { return .None }
     for i in 0..n {
         let b = m[80 + i * NAME_LEN..80 + i * NAME_LEN + NAME_LEN]
         let len: u64 = 0
         while len < NAME_LEN && b[len] != 0 { len = len + 1 }
         names.push(std.bytes.to_str(b[0..len]) catch { std.Malformed { .. } => return .None })
     }
-    .Some((std.bytes.load_u64_le(m, 8), p, names))
+    past.first = n
+    let at = 80 + n * NAME_LEN
+    if magic == MANIFEST_PROPS { return if m.len() == at + 8 { .Some((std.bytes.load_u64_le(m, 8), p, names, past)) } else { .None } }
+    if m.len() < at + 24 { return .None }
+    past.first = std.bytes.load_u64_le(m, at)
+    let eras = std.bytes.load_u64_le(m, at + 8)
+    if past.first >= n || eras > MAX_PROPS || m.len() != at + 24 + eras * 16 { return .None }
+    // Every era must be a whole number of entries, with fewer properties than the next.
+    let from: u64 = 0
+    for i in 0..eras {
+        let e = Era { end: std.bytes.load_u64_le(m, at + 16 + i * 16), props: std.bytes.load_u64_le(m, at + 24 + i * 16) }
+        if e.props >= n || e.end <= from || e.end > p.index_len || (e.end - from) % entry_len(e.props) != 0 { return .None }
+        if i > 0 && e.props <= past.eras[i - 1].props { return .None }
+        past.eras.push(e)
+        from = e.end
+    }
+    if (p.index_len - from) % entry_len(n) != 0 { return .None }
+    .Some((std.bytes.load_u64_le(m, 8), p, names, past))
 }
 
-/// How many properties the database in `dir` has.
-pub fn props_in(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
-    let (_, _, names) = parse_manifest(std.sys.Fs.read("${dir}/MANIFEST")?) ?? fail DbError { what: "MANIFEST is damaged" }
-    names.len()
+/// Why a manifest couldn't be read: an intact one of a newer format isn't damaged.
+priv fn manifest_error(m: [u8]) -> DbError {
+    let whole = m.len() >= 16 && m.len() % 8 == 0 && std.hash.crc32c(m[0..m.len() - 8]).to_u64() == std.bytes.load_u64_le(m, m.len() - 8)
+    let magic = if whole { std.bytes.load_u64_le(m, 0) } else { 0u64 }
+    let known = magic == MANIFEST_MAGIC || magic == MANIFEST_PROPS || magic == MANIFEST_PAST
+    DbError { what: if whole && !known { "MANIFEST has a format that this version doesn't know; use a newer one" } else { "MANIFEST is damaged" } }
 }
 
-/// Creates an empty database whose events have these properties. They can't be changed later.
+/// How many properties the database in `dir` has, and its index, ready for `table_with_props`. Only
+/// for a database at rest: what `Db.open` would repair stays as it is.
+pub fn index_in(dir: str) -> (u64, std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    let m = std.sys.Fs.read("${dir}/MANIFEST")?
+    let (_, p, names, past) = parse_manifest(m) ?? fail manifest_error(m)
+    (names.len(), read_index(dir, p.index_len, past, names.len())?)
+}
+
+/// The first `len` bytes of index.pak, widened.
+pub fn read_index(dir: str, len: u64, past: Past, props: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    if len == 0 { return std.bytes.Bytes.new() }
+    let index = std.sys.Fs.read("${dir}/index.pak")?
+    if index.len() < len { fail DbError { what: "index.pak is ${index.len()} bytes, expected ${len}" } }
+    widen(index.view_of()[0..len], past.eras, props)
+}
+
+/// Creates an empty database whose events have these properties. `Db.add_props` adds more later.
 pub fn create(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     if bad_names(names) is .Some(what) { fail DbError { what } }
     std.sys.Fs.make_dir_all(dir)?
@@ -219,12 +268,12 @@ pub fn create(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.Io
     for e in std.sys.Fs.list(dir)? {
         if e.name == "MANIFEST" || e.name.ends_with(".pak") || log_number(e.name) is .Some(_) { fail DbError { what: "${dir} already holds a database" } }
     }
-    write_manifest(dir, 1, NOTHING, names)?
+    write_manifest(dir, 1, NOTHING, names, Past { first: names.len(), eras: Vec.new<Era>() })?
 }
 
 /// Makes already synced `data.pak` and `index.pak` files in `dir` a database: a bulk load.
 pub fn adopt(dir: str, data_len: u64, index_len: u64, index_crc: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_manifest(dir, 1, Packs { data_len, index_len, index_crc, ids_len: 0, ids_crc: 0, dict_len: 0, dict_crc: 0 }, [])?
+    write_manifest(dir, 1, Packs { data_len, index_len, index_crc, ids_len: 0, ids_crc: 0, dict_len: 0, dict_crc: 0 }, [], Past { first: 0, eras: Vec.new<Era>() })?
 }
 
 // ---- Log records: magic, payload length, crc32c, then the payload. The payload is the epoch, the
@@ -329,17 +378,18 @@ pub fn Db.open(dir: str, seal_rows: u64) -> Db needs { std.sys.Fs } fails { std.
     for e in std.sys.Fs.list(dir)? { if log_number(e.name) is .Some(n) { logs.push(n) } }
     if std.sys.Fs.exists("${dir}/MANIFEST")? {
         let m = std.sys.Fs.read("${dir}/MANIFEST")?
-        let (epoch, files, names) = parse_manifest(m) ?? fail DbError { what: "MANIFEST is damaged" }
+        let (epoch, files, names, past) = parse_manifest(m) ?? fail manifest_error(m)
         db.epoch = epoch
         db.packs = files
         db.dict = Dict.new(names)
+        db.past = past
         // After a kill, the names we see (this manifest, the current logs) may not be on disk yet.
         // Make them so before removing the log that the previous manifest still needs.
         sync_dir(dir)?
     } else {
         // The manifest is written before any other file, so other files without one mean it was lost.
         if logs.len() > 0 || std.sys.Fs.exists("${dir}/data.pak")? || std.sys.Fs.exists("${dir}/index.pak")? { fail DbError { what: "MANIFEST is missing" } }
-        write_manifest(dir, db.epoch, db.packs, [])?
+        write_manifest(dir, db.epoch, db.packs, [], db.past)?
     }
     let p = db.packs
     trim("${dir}/data.pak", p.data_len)?
@@ -359,8 +409,9 @@ pub fn Db.open(dir: str, seal_rows: u64) -> Db needs { std.sys.Fs } fails { std.
     if p.index_len > 0 {
         let index = std.sys.Fs.read("${dir}/index.pak")?
         if std.hash.crc32c(index) != p.index_crc { fail DbError { what: "index.pak is damaged" } }
-        let stride = entry_len(db.dict.names.len())
-        for b in 0..index.len() / stride { db.sealed = db.sealed + std.bytes.load_u64_le(index, b * stride) }
+        let props = db.dict.names.len()
+        let all = widen(index, db.past.eras, props)
+        for b in 0..all.len() / entry_len(props) { db.sealed = db.sealed + std.bytes.load_u64_le(all, b * entry_len(props)) }
     }
     let first = db.epoch
     let last = first
@@ -410,14 +461,18 @@ pub fn Db.append_ids(mut db: Db, rows: Chunk, ids: [BatchId]) needs { std.sys.Fs
 }
 
 /// Everything needed to pack the rows logged so far while appends go on in a new log.
-pub struct Seal { rows: Chunk, ids: std.bytes.Bytes, texts: std.bytes.Bytes, names: Vec<str>, old_log: u64, at: Packs }
+pub struct Seal { rows: Chunk, ids: std.bytes.Bytes, texts: std.bytes.Bytes, names: Vec<str>, past: Past, old_log: u64, at: Packs }
 
 /// The packed files, as the manifest describes them.
 @derive(Copy) pub struct Packs { data_len: u64, index_len: u64, index_crc: u32, ids_len: u64, ids_crc: u32, dict_len: u64, dict_crc: u32 }
 
 /// Packs all logged rows into blocks and starts a new log.
 pub fn Db.seal(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
-    if db.mem.kind.len() == 0 { return }
+    if db.mem.kind.len() > 0 { seal_log(mut db)? }
+}
+
+/// Seals even if the log holds no rows, only IDs.
+priv fn seal_log(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     let s = Db.start_seal(mut db)?
     let p = encode(sort_rows(s.rows), s.at.data_len)
     let files = write_packs(db.dir, s, p)?
@@ -425,12 +480,51 @@ pub fn Db.seal(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, DbError
     Db.finish_seal(mut db, files)
 }
 
+/// Adds properties after the existing ones; rows stored before have them empty. Blocks stay as they
+/// are, so this takes no longer for a large database. It happens in one atomic step, or not at all.
+pub fn Db.add_props(mut db: Db, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    let all = db.dict.names.clone()
+    for s in names { all.push(s.clone()) }
+    change_names(mut db, all)?
+}
+
+/// Gives a property another name. Clients that name it in inserts have to use the new one.
+pub fn Db.rename_prop(mut db: Db, old: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    let all = db.dict.names.clone()
+    let p = Dict.find(db.dict, old) ?? fail DbError { what: "there is no property ${old}" }
+    all[p] = new.clone()
+    change_names(mut db, all)?
+}
+
+priv fn change_names(mut db: Db, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    if db.broken { fail DbError { what: "an earlier write failed; reopen the database" } }
+    if db.sealing > 0 { fail DbError { what: "a seal is running" } }
+    if bad_names(names) is .Some(what) { fail DbError { what } }
+    let had = db.dict.names.len()
+    let past = db.past.clone()
+    // The manifest below names only the current log. After a crash during a seal there are two that
+    // count, so everything logged has to be packed first, whichever log it is in. Besides, log
+    // records don't say how many properties they have, so none may be left from before.
+    if db.mem.kind.len() > 0 || db.new_ids.len() > 0 || db.new_texts.len() > 0 || db.wal_len > 0 { seal_log(mut db)? }
+    if names.len() > had {
+        let at = db.packs.index_len
+        let from = if past.eras.len() > 0 { past.eras[past.eras.len() - 1].end } else { 0u64 }
+        if at > from { past.eras.push(Era { end: at, props: had }) }
+    }
+    db.broken = true
+    write_manifest(db.dir, db.epoch, db.packs, names, past)?
+    db.broken = false
+    for _ in had..names.len() { db.dict.texts.push(no_texts()) }
+    db.dict.names = names.clone()
+    db.past = past
+}
+
 /// Sealing in steps, so that a second task can do the slow ones, `write_packs` and `publish`, while
 /// this one appends. Only one seal at a time. If a step fails, reopen the database.
 pub fn Db.start_seal(mut db: Db) -> Seal fails { DbError } {
     if db.broken { fail DbError { what: "an earlier write failed; reopen the database" } }
     if db.sealing > 0 { fail DbError { what: "already sealing" } }
-    let s = Seal { rows: db.mem, ids: db.new_ids, texts: db.new_texts, names: db.dict.names.clone(), old_log: db.epoch, at: db.packs }
+    let s = Seal { rows: db.mem, ids: db.new_ids, texts: db.new_texts, names: db.dict.names.clone(), past: db.past.clone(), old_log: db.epoch, at: db.packs }
     db.sealing = s.rows.kind.len()
     db.mem = empty_chunk()
     db.new_ids = std.bytes.Bytes.new()
@@ -457,7 +551,7 @@ pub fn write_packs(dir: str, s: Seal, p: Packed) -> Packs needs { std.sys.Fs } f
 
 /// Switches to the new blocks in one atomic step, then removes the logs they replace.
 pub fn publish(dir: str, s: Seal, files: Packs) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_manifest(dir, s.old_log + 1, files, s.names)?
+    write_manifest(dir, s.old_log + 1, files, s.names, s.past)?
     remove_logs(dir, s.old_log + 1)?
 }
 
@@ -516,7 +610,7 @@ pub fn Db.read_all(db: Db) -> Chunk needs { std.sys.Fs } fails { std.sys.IoError
     if db.sealing > 0 { fail DbError { what: "a seal is running" } }
     if db.packs.index_len > 0 {
         let data = std.sys.Fs.read("${db.dir}/data.pak")?
-        let index = std.sys.Fs.read("${db.dir}/index.pak")?
+        let index = read_index(db.dir, db.packs.index_len, db.past, props)?
         let t = table_with_props(data, index, index.len() / entry_len(props), data, props)
         let a = Vec.filled<u32>(CHUNK, 0)
         let k8 = Vec.filled<u8>(CHUNK, 0)

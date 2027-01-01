@@ -109,6 +109,32 @@ pub fn read_rows(d: [u8], props: u64) -> Batch fails { BadRows } {
     out
 }
 
+/// Reads rows that have only the properties called `given`, in that order, for a database that has
+/// `names`; the others are left empty. Without `given` they have the `first` ones, those that the
+/// database was created with: a client that doesn't know about later ones must not break.
+pub fn read_named(d: [u8], given: Option<Vec<str>>, names: [str], first: u64) -> Batch fails { BadRows } {
+    let to = Vec.new<u64>()
+    if given is .Some(list) {
+        for s in list {
+            let p = names.len()
+            for i in 0..names.len() { if names[i] == s { p = i } }
+            if p == names.len() { fail BadRows { what: "events have no property ${s}" } }
+            if to.contains(p) { fail BadRows { what: "${s} is named twice" } }
+            to.push(p)
+        }
+    } else { for i in 0..first { to.push(i) } }
+    let b = read_rows(d, to.len())?
+    let out = Batch { rows: b.rows.clone(), texts: Vec.new<Map<str, u32>>() }
+    out.rows.props = Vec.new<std.bytes.Bytes>()
+    out.rows = with_props(out.rows, names.len())
+    for _ in names { out.texts.push(no_texts()) }
+    for i in 0..to.len() {
+        out.rows.props[to[i]] = b.rows.props[i].clone()
+        out.texts[to[i]] = b.texts[i].clone()
+    }
+    out
+}
+
 /// The reverse of `read_rows`.
 pub fn write_rows(b: Batch) -> std.bytes.Bytes {
     if b.rows.props.len() == 0 { return to_row_binary(b.rows) }

@@ -104,13 +104,13 @@ priv fn sql(t: engine.Table, file: str, runs: u64) needs { std.os.Libc, std.task
     } }
 }
 
-/// Packs RowBinary rows from `file` into a new database in `dir`.
-priv fn pack(dir: str, file: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+/// Adds the RowBinary rows in `file` to the database in `dir`. `given` names their properties, as in `read_named`.
+priv fn pack(dir: str, file: str, given: Option<Vec<str>>) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
     let lock = engine.lock_dir(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let db = engine.Db.open(dir, std.u64.MAX)?
     let body = std.sys.Fs.read(file)?
-    let batch = engine.read_rows(body, db.dict.names.len()) catch { engine.BadRows { what } => fail engine.DbError { what } }
+    let batch = engine.read_named(body, given, db.dict.names, db.past.first) catch { engine.BadRows { what } => fail engine.DbError { what } }
     db.append(db.take(batch) ?? fail engine.DbError { what: "a property has too many different texts" })?
     db.seal()?
 }
@@ -160,10 +160,22 @@ priv fn analytics(dir: str, command: str) needs { std.os.Libc, std.tasks.Tasks, 
     let db = engine.Db.open(dir, std.u64.MAX)?
     db.seal()?
     let props = db.dict.names.len()
-    let index = std.sys.Fs.read("${dir}/index.pak") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    let index = engine.read_index(dir, db.packs.index_len, db.past, props)?
     let data = if db.packs.data_len > 0 { std.os.mmap_ro("${dir}/data.pak")? } else { std.ReadMap.empty() }
     defer { let _ = try std.ReadMap.close(move data) }
     std.os.write_raw_all(1, engine.run_analytics_with(engine.table_with_props(data.view_of(), index.view_of(), index.len() / engine.entry_len(props), data.view_of(), props), db.dict, command)?)?
+}
+
+/// Adds the properties `names`, or renames the first to the second, in a database that no server has open.
+priv fn change(dir: str, verb: str, names: Vec<str>) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+    if !std.sys.Fs.exists("${dir}/MANIFEST")? { fail engine.DbError { what: "${dir} is not a database" } }
+    let lock = engine.lock_dir(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = engine.Db.open(dir, std.u64.MAX)?
+    if verb == "add-property" { db.add_props(names)? } else { db.rename_prop(names[0], names[1])? }
+    let o = "properties:"
+    for s in db.dict.names { o.push(" ${s}") }
+    std.os.write_raw_all(1, "${o}\n")?
 }
 
 priv fn bench(t: engine.Table, runs: u64, dir: str) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
@@ -188,6 +200,7 @@ priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fail
         engine.create(a[1], a.slice(2, a.len()))?
         return
     }
+    if a.len() >= 3 && a[0] == "add-property" || a.len() == 4 && a[0] == "rename-property" { change(a[1], a[0], a.slice(2, a.len()))?; return }
     // Made-up users are numbered from 0, or with "spread" all over the u32 range. "mobile" adds properties.
     let n = a.len()
     while n > 0 && (a[n - 1] == "spread" || a[n - 1] == "mobile") { n = n - 1 }
@@ -198,14 +211,13 @@ priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fail
     if a.len() == 5 && a[0] == "ingest" { ingest(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?)?; return }
     if a.len() == 3 && a[0] == "gen" { gen(a[1], std.num.parse_u64(a[2])?)?; return }
     if a.len() == 2 && a[0] == "rowbinary" { rowbinary(std.num.parse_u64(a[1])?)?; return }
-    if a.len() == 3 && a[0] == "pack" { pack(a[1], a[2])?; return }
-    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE | create DIR [PROPERTY...] | story DIR USERS DAYS [spread] [mobile] | story-rows USERS DAYS [spread] [mobile] | analytics DIR COMMAND\n")?; return }
+    if a.len() == 3 && a[0] == "pack" { pack(a[1], a[2], .None)?; return }
+    if a.len() >= 4 && a[0] == "pack" { pack(a[1], a[2], .Some(a.slice(3, a.len())))?; return }
+    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE [PROPERTY...] | create DIR [PROPERTY...] | add-property DIR NAME... | rename-property DIR OLD NEW | story DIR USERS DAYS [spread] [mobile] | story-rows USERS DAYS [spread] [mobile] | analytics DIR COMMAND\n")?; return }
     if a[0] == "analytics" { analytics(a[1], a[2])?; return }
     let data = std.os.mmap_ro("${a[1]}/data.pak")?
     defer { let _ = try std.ReadMap.close(move data) }
-    let index = std.os.mmap_ro("${a[1]}/index.pak")?
-    defer { let _ = try std.ReadMap.close(move index) }
-    let props = engine.props_in(a[1])?
+    let (props, index) = engine.index_in(a[1])?
     let t = engine.table_with_props(data.view_of(), index.view_of(), index.len() / engine.entry_len(props), data.view_of(), props)
     if a[0] == "sql" { sql(t, a[3], std.num.parse_u64(a[2])?)?; return }
     bench(t, std.num.parse_u64(a[2])?, a[3])?

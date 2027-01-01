@@ -540,3 +540,190 @@ test "the first texts may come after the first seal and the first IDs" {
         assert stored(again)?.view_of() == stored(db)?.view_of() && Db.rows(again) == STEP * 2
     }
 }
+
+// ---- Changing properties ----
+
+/// Batch `k` as it reads in a database with `props` properties, if it was stored when there were `had`.
+priv fn grown(k: u64, had: u64, props: u64) -> Batch {
+    let b = mixed(k)
+    while b.texts.len() > had { let _ = try b.texts.pop(); let _ = try b.rows.props.pop() }
+    let out = Batch { rows: with_props(b.rows, props), texts: b.texts }
+    while out.texts.len() < props { out.texts.push(no_texts()) }
+    out
+}
+
+/// Names and rows are as after all the steps of `work_growing` so far, or all but the last one.
+priv fn growing_ok(acked: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db = Db.open(DIR, 1000)?
+        let n = Db.rows(db) / STEP
+        let props = db.dict.names.len()
+        // Batches 0 and 1 come before the first property, 2 to 4 before the second.
+        if n * STEP != Db.rows(db) || n < acked / STEP || n > acked / STEP + 1 { return false }
+        if props > 0 && n < 2 || props > 1 && n < 5 || props < 1 && n > 2 || props < 2 && n > 5 { return false }
+        if props == 2 && db.dict.names[0] != "platform" && db.dict.names[0] != "os" { return false }
+        let want = std.bytes.Bytes.new()
+        for k in 0..n { want.push_bytes(write_rows(grown(k, if k < 2 { 0u64 } else if k < 5 { 1 } else { 2 }, props))) }
+        if stored(db)?.view_of() != want.view_of() { return false }
+        for k in 0..n { if !db.seen(id(k)) { return false } }
+        // It still takes rows and another property.
+        Db.add_props(mut db, ["extra"])?
+        db.append(rows(0, STEP))?
+        db.seal()?
+        let again = Db.open(DIR, 1000)?
+        Db.rows(again) == (n + 1) * STEP && again.dict.names.len() == props + 1
+    } catch { DbError { .. } => false, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+priv fn work_growing(acked: std.sync.Shared<std.sync.Mutex<u64>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db = Db.open(DIR, 1000)?
+        for k in 0..8u64 {
+            // Before the first property the rows are packed, before the second some are only logged.
+            if k == 2 { db.seal()?; Db.add_props(mut db, ["platform"])? }
+            if k == 5 { Db.add_props(mut db, ["version"])? }
+            if k == 7 { Db.rename_prop(mut db, "platform", "os")? }
+            // Batches 4 and 6 arrive during a seal that is then killed, which leaves two logs that count.
+            if k == 4 || k == 6 { let _ = Db.start_seal(mut db)? }
+            let c = Db.take(mut db, grown(k, db.dict.names.len(), db.dict.names.len())) ?? fail DbError { what: "too many texts" }
+            db.append_ids(c, [id(k)])?
+            if k == 2 { db.seal()? }
+            let have = Db.rows(db)
+            std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = have })
+            if k == 4 || k == 6 { db = Db.open(DIR, 1000)? }
+        }
+    } catch { DbError { what } => fail as_io(DbError { what }), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+priv layer Growing(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let acked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn setup() fails { std.sys.IoError } { std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = 0 }) }
+    fn run() fails { std.sys.IoError } { work_growing(acked)? }
+    fn verify() -> bool fails { std.sys.IoError } { growing_ok(get(acked))? }
+}
+
+test "power loss while adding and renaming properties changes all or nothing" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, Growing } { std.sim.sim_fs_cut_sweep()? }
+    assert s.baseline()
+    assert s.first_bad() == (0u64, false)
+    assert s.passed() && s.edges() > 40
+}
+
+test "a failed write while changing properties loses nothing" {
+    for at in 1..80u64 { provide { std.sim.SimDisk, std.sys.SimFs } {
+        let acked = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move acked)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+        let _ = try work_growing(acked)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert growing_ok(get(acked))?
+    } }
+}
+
+test "changing properties: old blocks, old clients, limits, damage" {
+    provide { std.sys.MemFs } {
+        let db = Db.open(DIR, 1000)?
+        // A log that holds only an ID has no rows to seal, but must not be read with other properties.
+        db.append_ids(empty_chunk(), [id(90)])?
+        Db.add_props(mut db, ["a"])?
+        assert Db.open(DIR, 1000)?.seen(id(90))
+        db.append(rows(0, STEP))?
+        db.seal()?
+        let before = std.sys.Fs.read("/db/data.pak")?
+        let index = std.sys.Fs.read("/db/index.pak")?
+        Db.add_props(mut db, ["b", "c"])?
+        // No old block was touched.
+        assert std.sys.Fs.read("/db/data.pak")? == before && std.sys.Fs.read("/db/index.pak")? == index
+        assert db.past.first == 0 && db.past.eras.len() == 1
+        // Twice in a row, with nothing stored in between, adds no era.
+        Db.add_props(mut db, ["d"])?
+        assert db.past.eras.len() == 1 && db.past.eras[0].props == 1
+        for bad in ["a", "user", "B"] { assert try { Db.add_props(mut db, [bad.clone()])?; false } catch { DbError { .. } => true, std.sys.IoError { .. } => false } }
+        assert try { Db.rename_prop(mut db, "a", "b")?; false } catch { DbError { .. } => true, std.sys.IoError { .. } => false }
+        assert try { Db.rename_prop(mut db, "nope", "x")?; false } catch { DbError { .. } => true, std.sys.IoError { .. } => false }
+        let many = Vec.new<str>()
+        for i in 0..MAX_PROPS { many.push("p${i}") }
+        assert try { Db.add_props(mut db, many)?; false } catch { DbError { .. } => true, std.sys.IoError { .. } => false }
+        Db.rename_prop(mut db, "b", "bee")?
+        db.append(rows(STEP, STEP * 2))?
+        db.seal()?
+        let again = Db.open(DIR, 1000)?
+        assert again.dict.names == ["a", "bee", "c", "d"] && same_rows(Db.read_all(again)?, with_props(rows(0, STEP * 2), 4))
+        assert index_in(DIR)?.0 == 4 && index_in(DIR)?.1.len() == 2 * entry_len(4)
+        // Any change to the manifest is noticed, also one that has a valid checksum.
+        let good = std.sys.Fs.read("/db/MANIFEST")?
+        for i in 0..good.len() {
+            let x = good.clone()
+            x[i] = x[i] ^ 1
+            std.sys.Fs.write("/db/MANIFEST", x)?
+            assert open_fails()?
+        }
+        for (off, v) in [(0u64, 4u64), (8, 17), (16, 0), (16, 289), (16, 576), (16, 864), (24, 4), (24, 2)] {
+            let x = std.bytes.Bytes.new()
+            x.push_bytes(good[0..good.len() - 8])
+            x.put_u64_le(80 + 4 * 32 + off, v)
+            x.push_u64_le(std.hash.crc32c(x).to_u64())
+            std.sys.Fs.write("/db/MANIFEST", x.view_of().to_vec())?
+            assert open_fails()?
+        }
+    }
+    // Rows name their properties, in any order, or have those the database began with.
+    let names: [str; 3] = ["a", "b", "c"]
+    let wire = spelled(mixed(4))
+    let x = read_named(wire, .Some(["c", "a"]), names, 1)?
+    let y = read_rows(wire, 2)?
+    assert x.rows.props.len() == 3 && x.rows.props[2].view_of() == y.rows.props[0].view_of() && x.rows.props[0].view_of() == y.rows.props[1].view_of()
+    assert x.texts[1].len() == 1 && x.texts[2].keys_view().len() == y.texts[0].len()
+    assert write_rows(read_named(wire, .None, names, 2)?).len() == wire.len() + STEP
+    assert read_named(to_row_binary(rows(0, STEP)), .Some(Vec.new<str>()), names, 2)?.rows.kind.len() == STEP
+    for bad in [["a", "a"], ["a", "x"]] { let list = bad.to_vec(); assert !(try read_named(wire, .Some(list), names, 2)).is_ok() }
+}
+
+test "analytics read blocks from before a property as not having it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = Db.open(DIR, 1000000)?
+        let c = gen_journeys(500, 20, 3)
+        let n = c.kind.len()
+        db.append(c)?
+        db.seal()?
+        Db.add_props(mut db, ["platform", "app_version", "campaign"])?
+        let m = Db.take(mut db, mobile(c)) ?? fail DbError { what: "too many texts" }
+        db.append(m)?
+        db.seal()?
+        let (props, index) = index_in(DIR)?
+        let data = std.sys.Fs.read("/db/data.pak")?
+        let t = table_with_props(data, index, index.len() / entry_len(props), data, props)
+        for b in 0..blocks(t) { assert block_ok(t, b) }
+        let out = run_analytics_with(t, db.dict, "report events by platform")?
+        assert out.contains("\n(none)\t${n}\n") && out.ends_with("total\t${n * 2}\n")
+        assert run_analytics_with(t, db.dict, "report events platform=\"\"")? == "range\tevents\ntotal\t${n}\n"
+        assert run_analytics_with(t, db.dict, "sessions platform=\"\"")? == run_analytics_with(table_of(encode(sort_rows(c), 0).data, encode(sort_rows(c), 0).index), db.dict, "sessions")?
+    }
+}
+
+test "changing properties after a seal was killed keeps the rows of both logs" {
+    // The second log may be missing, empty, torn, hold only an ID, or hold rows.
+    for second in 0..5u64 { for rename in [false, true] { for props in 0..2u64 {
+        if rename && props == 0 { continue }
+        provide { std.sys.MemFs } {
+            if props > 0 { create(DIR, ["a"])? }
+            let db = Db.open(DIR, 1000)?
+            db.append_ids(rows(0, STEP), [id(0)])?
+            let _ = Db.start_seal(mut db)?
+            if second == 1 { std.sys.Fs.write("/db/wal.2", [])? }
+            if second == 2 { std.sys.Fs.write("/db/wal.2", [1, 2, 3])? }
+            if second == 3 { db.append_ids(empty_chunk(), [id(1)])? }
+            if second == 4 { db.append_ids(rows(STEP, STEP * 2), [id(1)])? }
+            let n = if second == 4 { STEP * 2 } else { STEP }
+            let back = Db.open(DIR, 1000)?
+            if rename { Db.rename_prop(mut back, "a", "b")? } else { Db.add_props(mut back, ["b"])? }
+            back.append(rows(n, n + STEP))?
+            for _ in 0..2u64 {
+                let again = Db.open(DIR, 1000)?
+                let all = if rename { 1u64 } else { props + 1 }
+                assert again.seen(id(0)) && again.seen(id(1)) == (second > 2)
+                assert same_rows(Db.read_all(again)?, with_props(rows(0, n + STEP), all))
+            }
+        }
+    } } }
+}

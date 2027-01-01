@@ -8,7 +8,7 @@ namespace server
 /// The packed part of a snapshot. Appending to data.pak never changes the mapped bytes. A mapping
 /// can't be shared between threads directly, so a query holds a lock on it. Queries use every core
 /// and gain nothing from overlapping. The committer only ever swaps the handle, without this lock.
-pub struct Sealed { map: std.ReadMap, index: Vec<u8> }
+pub struct Sealed { map: std.ReadMap, index: std.bytes.Bytes }
 
 pub struct Live {
     sealed: std.sync.Shared<std.sync.Mutex<Sealed>>,
@@ -58,9 +58,9 @@ pub enum Reply { Stored, Duplicate, TooManyTexts, Failed }
 pub struct Job { rows: engine.Batch, id: Option<engine.BatchId>, reply: std.sync.Sink<Reply> }
 
 /// `index_len` says whether anything is sealed: blocks whose columns are all constant take no data.
-priv fn load_sealed(dir: str, data_len: u64, index_len: u64) -> Sealed needs { std.sys.Fs } fails { std.sys.IoError } {
-    if index_len == 0 { return Sealed { map: std.ReadMap.empty(), index: Vec.new<u8>() } }
-    let index = std.sys.Fs.read("${dir}/index.pak")?
+priv fn load_sealed(dir: str, data_len: u64, index_len: u64, past: engine.Past, props: u64) -> Sealed needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError } {
+    if index_len == 0 { return Sealed { map: std.ReadMap.empty(), index: std.bytes.Bytes.new() } }
+    let index = engine.read_index(dir, index_len, past, props)?
     if data_len == 0 { return Sealed { map: std.ReadMap.empty(), index } }
     let fd = std.sys.Fs.open("${dir}/data.pak", std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -74,9 +74,9 @@ priv fn close_sealed(move s: std.sync.Shared<std.sync.Mutex<Sealed>>) {
     })
 }
 
-pub fn Live.of(db: engine.Db) -> Live needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Live.of(db: engine.Db) -> Live needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError } {
     Live {
-        sealed: std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs.data_len, db.packs.index_len)?), segs: [Segment.of(db.epoch, db.mem)], 
+        sealed: std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs.data_len, db.packs.index_len, db.past, db.dict.names.len())?), segs: [Segment.of(db.epoch, db.mem)], 
         dict: std.sync.Shared.new_mutex<engine.Dict>(db.dict.clone()), fresh: std.bytes.Bytes.new(),
         stats: Stats { rows: db.rows(), batches: 0, flushes: 0, duplicates: 0 },
     }
@@ -101,7 +101,8 @@ pub fn seal_loop(dir: str, todo: std.sync.Channel<engine.Seal>, done: std.sync.C
     loop {
         let s = todo.recv() catch { std.sync.ChannelClosed {} => break }
         let r: Option<engine.Packs> = try { .Some(seal(dir, s, live)?) } catch {
-            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("server: ${kind} while writing the database"); .None }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("server: ${kind} while writing the database"); .None },
+            engine.DbError { what } => { std.sys.Stdio.eprintln("server: ${what}"); .None },
         }
         if r is .None { on_failure() }
         let _ = done.send(r)
@@ -109,13 +110,13 @@ pub fn seal_loop(dir: str, todo: std.sync.Channel<engine.Seal>, done: std.sync.C
 }
 
 priv fn seal(dir: str, s: engine.Seal, live: std.sync.Shared<std.sync.Mutex<Live>>) -> engine.Packs
-    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, engine.DbError }
 {
     let p = pack(engine.sort_rows(s.rows))
     engine.shift_offsets(mut p.index, s.at.data_len, s.names.len())
     let files = engine.write_packs(dir, s, p)?
     engine.publish(dir, s, files)?
-    let new = std.sync.Shared.new_mutex(load_sealed(dir, files.data_len, files.index_len)?)
+    let new = std.sync.Shared.new_mutex(load_sealed(dir, files.data_len, files.index_len, s.past, s.names.len())?)
     // Swap in the new blocks and drop the segment they replace in one step, so that no query sees
     // the rows twice or not at all.
     let old = std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Mutex<Sealed>> {

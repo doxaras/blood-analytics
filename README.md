@@ -67,7 +67,7 @@ A condition is `did EVENT [with PROPERTY=text] [>= N] [in Nd]` or `spent >= N [i
 
 ### Properties
 
-Declare them when creating the database; they can't be changed later.
+Declare them when creating the database, or add and rename them later.
 
 ```sh
 out/engine create /tmp/app platform app_version campaign
@@ -83,8 +83,16 @@ funnel view>cart>purchase where did signup with campaign="summer sale"
 segment did push_open with platform=ios with app_version=5.2 in 7d
 ```
 
-- **Inserting:** the RowBinary row is followed by one `String` per property, in the order they were declared. An empty text
-  means not given; reports show it as `(none)`, and `platform=""` selects it.
+- **Inserting:** the RowBinary row is followed by one `String` per property. `POST /insert?properties=campaign,platform` says
+  which ones and in what order; the rest are left empty. Without it, a row has those that the database was created with, so
+  clients that don't know about later ones keep working.
+- **Not given** is the same as an empty text. Reports show it as `(none)`, and `platform=""` selects it.
+- **Changing them,** while no server has the database open:
+  `out/engine add-property /tmp/app device_model` and `out/engine rename-property /tmp/app campaign source`. Neither touches stored
+  blocks, so both are quick on a large database; older events have `(none)` for a new property. Clients that name a renamed
+  property have to use its new name. Properties can't be removed, and versions from before this feature can't open a
+  database that one was added to.
+- `/insert` refuses any other option in its address, since a misspelt one would change what the rows mean.
 - **Splitting:** `funnel ... by` counts a user under the value of their first event of the first step, `retention ... by`
   under that of the event that put them in their cohort. `sessions`, `paths` and `rfm` can be filtered but not split.
 - **Filtering:** `platform=ios` keeps the events that have it. `did EVENT with A=x with B=y` needs one event with both.
@@ -94,7 +102,8 @@ segment did push_open with platform=ios with app_version=5.2 in 7d
 
 Each row stores a small number per property, bit-packed like the other columns; the texts are kept once, in `dict.pak`. New
 texts are logged in the same record as the rows that use them, so a crash can't separate the two. A database without
-properties has exactly the same files as before.
+properties has exactly the same files as before. Once one is added, `MANIFEST` notes up to where the index has
+fewer of them, and those blocks read as if they had the new one, empty.
 
 **How the numbers are defined**
 
@@ -128,6 +137,10 @@ Properties were checked the same way, including power loss at every step and 40 
 clients kept inventing texts (`bench/crash_props.py`): every batch was there once, with the right texts. About 30,000 random queries
 on 459 random databases matched an independent model in Python. Of the first 19 deliberate bugs the tests missed five; now
 those and six more are all caught.
+
+Adding and renaming were checked with power loss at every step, about 1,000 random changes between 30,000 queries compared with the
+Python model, and 40 kills of a server while it packed its log, each followed by a change (`bench/crash_change.py`). A review
+found what the first tests had not: changing properties right after such a kill lost confirmed events. That is fixed and tested.
 
 ### Against ClickHouse
 
@@ -194,6 +207,7 @@ python3 -I bench/crash.py 400                                               # ki
 python3 -I bench/ingest.py                                                  # durable ingest speed, one writer
 python3 -I bench/crash_serve.py 200                                         # kill -9 the server under load
 python3 -I bench/crash_props.py 40                                          # the same for events with properties
+python3 -I bench/crash_change.py 40                                         # kill while packing, then change properties
 python3 -I bench/serve.py                                                   # HTTP, against a ClickHouse server
 python3 -I bench/sql.py 2 3                                                 # 28 SQL queries: check answers, then time
 python3 -I bench/fuzz_sql.py 4000 SEED [ROWS]                               # random SQL, compared with ClickHouse

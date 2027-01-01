@@ -28,8 +28,22 @@ priv layer Routes(): http.Exchange {
 /// move them all, and rows can't be deleted.
 const MAX_AHEAD_MS: u64 = 86400000
 
-priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, props: u64) -> http.Response needs { std.sys.Clock } {
-    let rows = engine.read_rows(req.body_bytes(), props) catch { engine.BadRows { what } => return http.Response.text(400u16, "${what}\n") }
+/// The properties that an insert says its rows have, from `?properties=platform,campaign`. Anything
+/// else there is refused, because a misspelt option would change what the rows mean.
+priv fn given(req: http.Request) -> Option<Vec<str>> fails { engine.BadRows } {
+    let raw = std.bytes.to_str(req.query()) ?? "?"
+    if raw.len() == 0 { return .None }
+    let q = raw.replace("%2C", ",").replace("%2c", ",")
+    if !q.starts_with("properties=") { fail engine.BadRows { what: "the only option is ?properties=NAME,NAME" } }
+    let rest: view str = q["properties=".len()..]
+    let list = rest.to_owned()
+    let out = Vec.new<str>()
+    if list.len() > 0 { for s in list.split(",") { out.push(s.clone()) } }
+    .Some(out)
+}
+
+priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, names: Vec<str>, first: u64) -> http.Response needs { std.sys.Clock } {
+    let rows = try { engine.read_named(req.body_bytes(), given(req)?, names, first)? } catch { engine.BadRows { what } => return http.Response.text(400u16, "${what}\n") }
     let n = rows.rows.kind.len()
     if n == 0 { return http.Response.text(400u16, "no rows\n") }
     let limit = (std.time.wall_ns() / 1000000).to_u64() + MAX_AHEAD_MS
@@ -57,14 +71,14 @@ priv fn respond(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) 
     try { http.Response.text(200u16, query(live, q, text)?) } catch { QueryError { what } => http.Response.text(400u16, "${what}\n") }
 }
 
-priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>, props: u64): http.WorkerHandler
+priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>, names: Vec<str>, first: u64): http.WorkerHandler
     needs { std.tasks.Tasks, std.sys.Clock }
 {
     // Queries run one at a time. Limit how many wait, to keep most workers for inserts.
     let queued: std.sync.Semaphore = std.sync.Semaphore.new(16)
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(match meta.route_id {
-            INSERT => insert(req, jobs, props),
+            INSERT => insert(req, jobs, names, first),
             QUERY => {
                 let q: Option<u64> = try std.num.parse_u64(req.param(0) ?? "")
                 match q {
@@ -99,7 +113,8 @@ priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
     let lock = engine.lock_dir(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let db = engine.Db.open(dir, std.u64.MAX)?
-    let props = db.dict.names.len()
+    let names = db.dict.names.clone()
+    let first = db.past.first
     let live = std.sync.Shared.new_mutex<Live>(Live.of(db)?)
     defer std.sync.Shared.release_mutex_with(move live, |move l: Live| { l.close() })
     let jobs = std.sync.Channel.new<Job>(WORKERS)
@@ -123,7 +138,7 @@ priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
     let done = std.sync.Channel.new<Option<engine.Packs>>(1)
     defer std.sync.Channel.release(move done)
     let broken = std.sync.Atomic.new<bool>(false)
-    provide { http.SseHub.None, Work(jobs, live, props) } {
+    provide { http.SseHub.None, Work(jobs, live, names, first) } {
         scope {
             let committer = fork { if hand.try_recv() is .Ok(mine) { commit_loop(move mine, jobs, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) } }
             let sealer = fork { seal_loop(dir, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) }
