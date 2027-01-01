@@ -1,0 +1,147 @@
+namespace server
+
+// A closed-loop load generator: each client sends its next batch once the last one is answered.
+// Batch k is always generator rows k*size.., with "batch-k" as its ID, so what a database should
+// hold after a run is known exactly.
+
+/// Row count the generator spreads over 30 days.
+const TOTAL: u64 = 100000000
+
+/// Reads one response into `rx` and returns its status. Handles the small replies both servers send.
+priv fn read_reply(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    rx.clear()
+    loop {
+        if std.sys.Net.recv_upto(fd, mut rx, 65536)? == 0 { fail std.sys.io(std.sys.IoKind.UnexpectedEof, "response") }
+        let d: [u8] = rx.view_of()
+        let head = std.bytes.find(d, 0, d.len(), b"\r\n\r\n")
+        if head >= d.len() { continue }
+        let text = std.bytes.to_str(d[0..head]) ?? ""
+        let done = false
+        for line in text.split("\r\n") {
+            let l = line.lower()
+            if l.starts_with("content-length: ") { done = d.len() >= head + 4 + (std.num.parse_u64(l[16..]) ?? 0) }
+            if l.starts_with("transfer-encoding: chunked") { done = d.ends_with(b"0\r\n\r\n") }
+        }
+        if done { return std.num.parse_u64(text[9..12]) ?? 0 }
+    }
+}
+
+priv struct Client { ns: Vec<u64>, retries: u64, refused: u64 }
+
+/// Sends every request until it is confirmed, reconnecting and retrying after any failure.
+priv fn client(port: u16, requests: Vec<std.bytes.Bytes>) -> Client needs { std.sys.Net, std.sys.Clock } {
+    let out = Client { ns: Vec.new<u64>(), retries: 0, refused: 0 }
+    let rx = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let tries: u64 = 0
+    while i < requests.len() {
+        let r = try {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            while i < requests.len() {
+                let t0 = std.perf.now_ns()
+                std.sys.Net.send(fd, requests[i])?
+                let status = read_reply(fd, mut rx)?
+                if status != 200 {
+                    if status != 503 { out.refused = out.refused + 1; i = i + 1; continue }
+                    fail std.sys.io(std.sys.IoKind.Invalid, "503")
+                }
+                out.ns.push(std.perf.now_ns() - t0)
+                i = i + 1
+                tries = 0
+            }
+        }
+        if r.is_err() {
+            out.retries = out.retries + 1
+            tries = tries + 1
+            if tries > 2000 { out.refused = out.refused + requests.len() - i; return out }
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+    out
+}
+
+pub fn load(port: u16, path: str, clients: u64, size: u64, first: u64, batches: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let ids = Vec.new<u64>()
+    for c in 0..clients { ids.push(c) }
+    let work = std.tasks.par_map(ids, { c =>
+        let v = Vec.new<std.bytes.Bytes>()
+        let k = first + c
+        while k < first + batches {
+            let body = engine.to_row_binary(engine.gen_chunk(k * size, (k + 1) * size, TOTAL))
+            let r = std.bytes.Bytes.with_capacity(body.len() + 512)
+            r.push_str("POST ${path} HTTP/1.1\r\nHost: localhost\r\nIdempotency-Key: batch-${k}\r\nContent-Length: ${body.len()}\r\n\r\n")
+            r.push_bytes(body)
+            v.push(r)
+            k = k + clients
+        }
+        v
+    })
+    let t0 = std.perf.now_ns()
+    let done = Vec.new<Client>()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Client, std.tasks.NoError>>()
+        for c in ids { tasks.push_linear(fork { client(port, work[c]) }) }
+        Vec.drain_with(move tasks) { move t => done.push(t.join_ok()) }
+    }
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1000000000.0
+    let ns = Vec.new<u64>()
+    let retries: u64 = 0
+    let refused: u64 = 0
+    for c in done { for x in c.ns { ns.push(x) }; retries = retries + c.retries; refused = refused + c.refused }
+    ns.sort()
+    let rate = (ns.len() * size).to_f64() / secs
+    let p50 = if ns.len() == 0 { 0u64 } else { ns[ns.len() / 2] / 1000 }
+    let p99 = if ns.len() == 0 { 0u64 } else { ns[ns.len() * 99 / 100] / 1000 }
+    std.sys.Stdio.write_out("rows_per_s ${rate.to_u64()} confirmed ${ns.len()} retries ${retries} refused ${refused} p50_us ${p50} p99_us ${p99}\n")?
+}
+
+const MAX_FEED: u64 = 4000000
+
+/// Streams rows stamped with the current time until interrupted, 20 batches a second. The rate swings
+/// between half and one and a half times `rate` over 30 seconds, to give a dashboard something to show.
+pub fn feed(port: u16, rate: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, engine.DbError } {
+    if rate < 20 || rate > MAX_FEED { fail engine.DbError { what: "the rate must be from 20 to ${MAX_FEED} rows a second" } }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let run = std.time.wall_ns()
+    let due = std.perf.now_ns()
+    let from: u64 = 0
+    let k: u64 = 0
+    while true {
+        let phase = k % 600
+        let wave = if phase < 300 { phase } else { 600 - phase }
+        let n = std.num.max(rate / 20 * (150 + wave) / 300, 1)
+        if from + n > TOTAL { from = 0 }
+        let rows = engine.gen_chunk(from, from + n, TOTAL)
+        from = from + n
+        let now = (std.time.wall_ns() / 1000000).to_u64()
+        rows.ts.clear()
+        // Up to two seconds late, like events from real clients.
+        for i in 0..n { rows.ts.push_u64_le(now - (i * 7919) % 2000) }
+        let body = engine.to_row_binary(rows)
+        let r = std.bytes.Bytes.with_capacity(body.len() + 512)
+        r.push_str("POST /insert HTTP/1.1\r\nHost: localhost\r\nIdempotency-Key: feed-${run}-${k}\r\nContent-Length: ${body.len()}\r\n\r\n")
+        r.push_bytes(body)
+        std.sys.Net.send(fd, r)?
+        let status = read_reply(fd, mut rx)?
+        if status != 200 { fail engine.DbError { what: "the server answered ${status}" } }
+        k = k + 1
+        due = due + 50000000
+        let t = std.perf.now_ns()
+        if due > t { std.time.sleep(std.time.nanos(due - t)) } else { due = t }
+    }
+}
+
+/// Whether the database in `dir` holds exactly the generator's first `rows` rows, in any order.
+pub fn check(dir: str, rows: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, engine.DbError } {
+    let lock = engine.lock_dir(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = engine.Db.open(dir, 1000000)?
+    if db.rows() != rows { fail engine.DbError { what: "${db.rows()} rows, expected ${rows}" } }
+    if !engine.same_rows(engine.sort_rows(db.read_all()?), engine.gen_chunk(0, rows, TOTAL)) { fail engine.DbError { what: "rows differ from the generator" } }
+    std.sys.Stdio.write_out("ok ${rows}\n")?
+}

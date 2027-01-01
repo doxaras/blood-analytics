@@ -1,0 +1,67 @@
+namespace engine
+
+// Made-up user journeys for trying the analytics. `gen_chunk` draws every column independently,
+// which is right for timing scans but makes funnels and retention meaningless. Here users sign up,
+// come back for a while, browse, sometimes buy and now and then ask for their money back.
+
+/// A small deterministic random stream.
+priv struct Rng { state: u64 }
+
+@overflow(wrap) priv fn roll(mut r: Rng, n: u64) -> u64 {
+    r.state = r.state + 1
+    mix64(r.state) % n
+}
+
+priv fn add_event(mut c: Chunk, ts: u64, user: u64, kind: u64, country: u64, dur: u64, price: u64) {
+    c.ts.push_u64_le(ts); c.user.push_u32_le(user.to_u32()); c.kind.push_byte(kind.to_u8())
+    c.country.push_byte(country.to_u8()); c.dur.push_u32_le(dur.to_u32()); c.price.push_u32_le(price.to_u32())
+}
+
+/// The events of `users` users over `days` days from `BASE_MS`, sorted by time. The same arguments
+/// always give the same rows.
+@overflow(wrap) priv fn seed_of(seed: u64, user: u64) -> u64 { mix64(seed + mix64(user)) }
+
+pub fn gen_journeys(users: u64, days: u64, seed: u64) -> Chunk {
+    let c = empty_chunk()
+    let end = BASE_MS + days * DAY_MS
+    for u in 0..users {
+        let r = Rng { state: seed_of(seed, u) }
+        let a = roll(mut r, 64)
+        let country = a * roll(mut r, 64) / 64
+        // How keen the user is: the chance, in percent, of coming back after a visit.
+        let keen = 30 + roll(mut r, 66)
+        let day = roll(mut r, days)
+        let first = true
+        while day < days {
+            let t = BASE_MS + day * DAY_MS + roll(mut r, DAY_MS)
+            let events = Vec.new<u64>()
+            events.push(VIEW)
+            for _ in 0..roll(mut r, 4) { events.push(VIEW) }
+            if roll(mut r, 100) < 45 { events.push(SEARCH) }
+            if roll(mut r, 100) < 60 { events.push(CLICK) }
+            if first && roll(mut r, 100) < 55 { events.push(SIGNUP) }
+            if roll(mut r, 100) < 12 + keen / 4 {
+                events.push(CART)
+                if roll(mut r, 100) < 65 {
+                    events.push(CHECKOUT)
+                    if roll(mut r, 100) < 72 { events.push(PURCHASE) }
+                }
+            }
+            let price: u64 = 500 + roll(mut r, 150) * roll(mut r, 150)
+            for k in events {
+                if t >= end { break }
+                let d = roll(mut r, 245)
+                add_event(mut c, t, u, k, country, d * d, if k == PURCHASE { price } else { 0u64 })
+                if k == PURCHASE && roll(mut r, 100) < 4 {
+                    let later = t + DAY_MS + roll(mut r, 5 * DAY_MS)
+                    if later < end { add_event(mut c, later, u, REFUND, country, 0, price) }
+                }
+                t = t + 3000 + roll(mut r, 120000)
+            }
+            first = false
+            if roll(mut r, 100) >= keen { break }
+            day = day + 1 + roll(mut r, 10)
+        }
+    }
+    sort_rows(c)
+}

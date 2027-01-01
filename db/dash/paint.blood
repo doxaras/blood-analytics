@@ -1,0 +1,260 @@
+namespace dash
+
+// Draws the model into a grid of character cells. Magnitudes are one blue; green and red only ever
+// mean up and down, and always come with a word.
+
+pub struct Ui {
+    /// The query being typed, if the prompt is open.
+    input: Option<str>,
+    mouse: Option<(u64, u64)>,
+    now: u64,
+}
+
+const SURFACE: u32 = 0x191919
+const INK: u32 = 0xefefef
+const INK2: u32 = 0x9c9c9c
+const HAIR: u32 = 0x303030
+const AXIS: u32 = 0x474747
+const BLUE: u32 = 0x338ced
+const GOOD: u32 = 0x0aac23
+const WARN: u32 = 0xfbb315
+const BAD: u32 = 0xdc3c3d
+
+priv fn ink(c: u32) -> terminal.Style { terminal.Style { fg: terminal.hex_color(c), bg: terminal.hex_color(SURFACE), attr: terminal.ATTR_NONE } }
+priv fn bold(c: u32) -> terminal.Style { terminal.Style { fg: terminal.hex_color(c), bg: terminal.hex_color(SURFACE), attr: terminal.ATTR_BOLD } }
+
+/// Writes at most `w` columns and returns how many were used.
+priv fn put(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.Style) -> u64 { if x >= g.cols || y >= g.rows { 0 } else { terminal.put_str_clipped(mut g, x, y, std.num.min(w, g.cols - x), s, st) - x } }
+/// Right-aligned in `w` columns.
+priv fn right(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.Style) {
+    let n = s.str_width()
+    let _ = put(mut g, if n < w { x + w - n } else { x }, y, w, s, st)
+}
+
+/// A box on the screen.
+@derive(Copy) priv struct Box { x: u64, y: u64, w: u64, h: u64 }
+
+pub fn paint(mut g: terminal.Grid, m: Model, ui: Ui) {
+    let all = terminal.rect(0, 0, g.cols, g.rows)
+    terminal.clear_rect(mut g, all, ink(INK))
+    terminal.hide_cursor(mut g)
+    if g.cols < 80 || g.rows < 22 { let _ = put(mut g, 1, 0, g.cols, "Needs 80 x 22, this is ${g.cols} x ${g.rows}. q quits.", ink(INK)); return }
+    header(mut g, m)
+    tiles(mut g, m)
+    let w = g.cols - 2
+    let body = g.rows - 7
+    let low = std.num.min(14, body / 2)
+    let high = body - low
+    let half = (w - 3) / 2
+    ingest_chart(mut g, m, ui, Box { x: 1, y: 6, w: half, h: high - 1 })
+    time_chart(mut g, m, ui, Box { x: half + 4, y: 6, w: w - half - 3, h: high - 1 })
+    let y = 6 + high
+    if ui.input is .Some(_) || m.answer is .Some(_) || m.running { answer(mut g, m, Box { x: 1, y, w, h: low - 1 }) } else {
+        let wide = w >= 116
+        let n: u64 = if wide { 4 } else { 3 }
+        let c = (w - (n - 1) * 3) / n
+        bars(mut g, m, 2, "Top countries", "rows", Box { x: 1, y, w: c, h: low - 1 })
+        bars(mut g, m, 3, "Kinds", "rows · p99 ms", Box { x: c + 4, y, w: c, h: low - 1 })
+        if wide { bars(mut g, m, 4, "Top users", "rows", Box { x: 2 * c + 7, y, w: c, h: low - 1 }) }
+        let x = 1 + (n - 1) * (c + 3)
+        timings(mut g, m, Box { x, y, w: w + 1 - x, h: low - 1 })
+    }
+    footer(mut g, m, ui)
+}
+
+priv fn header(mut g: terminal.Grid, m: Model) {
+    let x = 1 + put(mut g, 1, 0, 30, "blood-analytics", bold(INK)) + 2
+    x = x + put(mut g, x, 0, 2, "● ", ink(if m.connected { GOOD } else { BAD }))
+    x = x + put(mut g, x, 0, 50, if m.connected { "live on port ${m.port}" } else { "no answer on port ${m.port}, retrying" }, ink(INK2))
+    if m.paused { let _ = put(mut g, x + 2, 0, 20, "‖ queries paused", ink(WARN)) }
+    let kind = if m.kind is .Some(k) { "kind ${k}" } else { "all kinds" }
+    right(mut g, g.cols / 2, 0, g.cols / 2 - 1, "${WINDOW_NAMES[m.window]} · ${kind}", ink(INK))
+}
+
+priv fn tiles(mut g: terminal.Grid, m: Model) {
+    let n = m.samples.len()
+    let total = if n > 0 { commas(m.samples[n - 1].rows) } else { "–" }
+    let rate = "–"
+    let batches = "–"
+    let group = "–"
+    if recent(m.samples, 2000000000) is .Some((a, b)) {
+        let secs = (b.at - a.at).to_f64() / 1000000000.0
+        rate = short((b.rows - a.rows).to_f64() / secs)
+        batches = short((b.batches - a.batches).to_f64() / secs)
+        if b.flushes > a.flushes { group = short((b.rows - a.rows).to_f64() / (b.flushes - a.flushes).to_f64()) }
+    }
+    let dup = if n > 0 { commas(m.samples[n - 1].duplicates) } else { "–" }
+    let c = (g.cols - 2) / 5
+    for (i, label, v) in [(0u64, "Rows stored", total), (1u64, "Rows/s", rate), (2u64, "Batches/s", batches), (3u64, "Rows per disk flush", group), (4u64, "Repeats ignored", dup)] {
+        let _ = put(mut g, 1 + i * c, 2, c - 1, label, ink(INK2))
+        let _ = put(mut g, 1 + i * c, 3, c - 1, v, bold(INK))
+    }
+}
+
+/// Columns over a baseline with the scale on the left, drawn in eighths of a cell. Returns the
+/// plot's left edge. None leaves a gap. The column under the mouse is lit.
+priv fn columns(mut g: terminal.Grid, b: Box, v: Vec<Option<f64>>, lit: Option<u64>) {
+    let gutter: u64 = 6
+    let h = b.h - 3
+    let top = 1.0
+    for x in v { if x is .Some(y) { top = std.num.max(top, y) } }
+    top = nice(top)
+    right(mut g, b.x, b.y + 1, gutter - 1, short(top), ink(INK2))
+    right(mut g, b.x, b.y + h, gutter - 1, "0", ink(INK2))
+    for x in 0..v.len() {
+        let col = b.x + gutter + x
+        terminal.put_char(mut g, col, b.y + 1, std.text.Char(0x2594), ink(HAIR))
+        terminal.put_char(mut g, col, b.y + 1 + h, std.text.Char(0x2594), ink(AXIS))
+        if v[x] is .Some(y) {
+            let eighths = (y / top * (h * 8).to_f64() + 0.5).to_u64()
+            // Something is never drawn as nothing.
+            if eighths == 0 && y > 0.0 { eighths = 1 }
+            let st = ink(if lit is .Some(l) && l == x { INK } else { BLUE })
+            for r in 0..h {
+                let left = if eighths > r * 8 { std.num.min(eighths - r * 8, 8) } else { 0 }
+                if left > 0 { terminal.put_eighth_v(mut g, col, b.y + h - r, left.to_u8(), st) }
+            }
+        }
+    }
+}
+
+/// The column of an `n`-wide plot in `b` that the mouse is over.
+priv fn hovered(ui: Ui, b: Box, n: u64) -> Option<u64> {
+    if ui.mouse is .Some((x, y)) { if x >= b.x + 6 && x < b.x + 6 + n && y > b.y && y < b.y + b.h - 1 { return .Some(x - b.x - 6) } }
+    .None
+}
+
+priv fn title(mut g: terminal.Grid, b: Box, s: str, note: str) {
+    let n = put(mut g, b.x, b.y, b.w, s, bold(INK))
+    if note.str_width() + n + 2 <= b.w { right(mut g, b.x + n, b.y, b.w - n, note, ink(INK2)) }
+}
+
+priv fn axis(mut g: terminal.Grid, b: Box, n: u64, l: str, r: str) {
+    let _ = put(mut g, b.x + 6, b.y + b.h - 1, n, l, ink(INK2))
+    right(mut g, b.x + 6, b.y + b.h - 1, n, r, ink(INK2))
+}
+
+/// The last minute of stored rows, as a rate.
+priv fn ingest_chart(mut g: terminal.Grid, m: Model, ui: Ui, b: Box) {
+    let n = b.w - 6
+    let span_ns: u64 = 60000000000
+    let v = rates(m.samples, n, span_ns)
+    let lit = hovered(ui, b, n)
+    let note = "last 60 s"
+    if lit is .Some(i) { if v[i] is .Some(y) { note = "${short(y)}/s, ${((n - i) * 60 + n / 2) / n} s ago" } }
+    title(mut g, b, "Rows stored per second", note)
+    columns(mut g, b, v, lit)
+    axis(mut g, b, n, "60 s ago", "now")
+}
+
+/// Events by their own time, in 60 buckets. Each is as many columns wide as fit.
+priv fn time_chart(mut g: terminal.Grid, m: Model, ui: Ui, b: Box) {
+    let each = std.num.max((b.w - 6) / BUCKETS, 1)
+    // A narrow chart shows the newest buckets that fit.
+    let shown = std.num.min(BUCKETS, b.w - 6)
+    let count = Vec.filled<u64>(BUCKETS, 0)
+    for row in m.results[1] { if row.len() == 2 {
+        let i = std.num.parse_u64(row[0]) ?? BUCKETS
+        if i < BUCKETS { count[BUCKETS - 1 - i] = std.num.parse_u64(row[1]) ?? 0 }
+    } }
+    let v = Vec.new<Option<f64>>()
+    for i in BUCKETS - shown..BUCKETS { for _ in 0..each { v.push(if m.step > 0 { .Some(count[i].to_f64()) } else { .None }) } }
+    let lit = hovered(ui, b, v.len())
+    let note = if m.step > 0 { "each ${span(m.step)}" } else { "no rows yet" }
+    if lit is .Some(i) { if m.step > 0 {
+        let j = BUCKETS - shown + i / each
+        note = "${commas(count[j])} rows, ${span((BUCKETS - j) * m.step)} back"
+    } }
+    title(mut g, b, "Events by time", note)
+    columns(mut g, b, v, lit)
+    axis(mut g, b, v.len(), if m.step > 0 { "${span(shown * m.step)} back" } else { "" }, "newest event")
+}
+
+/// Ranked bars: label, bar, value.
+priv fn bars(mut g: terminal.Grid, m: Model, panel: u64, name: str, unit: str, b: Box) {
+    title(mut g, b, name, unit)
+    let rows = m.results[panel]
+    let top = 1.0
+    for r in rows { if r.len() > 1 { top = std.num.max(top, (std.num.parse_u64(r[1]) ?? 0).to_f64()) } }
+    let extra: u64 = if panel == 3 { 7 } else { 0 }
+    let label: u64 = if panel == 4 { 8 } else { 4 }
+    let w = b.w - label - 7 - extra
+    for i in 0..std.num.min(rows.len(), b.h - 2) {
+        let r: view Vec<str> = rows[i]
+        if r.len() < 2 { continue }
+        let y = b.y + 1 + i
+        right(mut g, b.x, y, label - 1, r[0], ink(INK))
+        let c = (std.num.parse_u64(r[1]) ?? 0).to_f64()
+        let eighths = std.num.max((c / top * (w * 8).to_f64() + 0.5).to_u64(), 1)
+        for j in 0..w { let left = if eighths > j * 8 { std.num.min(eighths - j * 8, 8) } else { 0 }; if left > 0 { terminal.put_eighth_h(mut g, b.x + label + j, y, left.to_u8(), ink(BLUE)) } }
+        right(mut g, b.x + label + w, y, 7, short(c), ink(INK))
+        if panel == 3 && r.len() > 2 { right(mut g, b.x + label + w + 7, y, 7, commas(std.num.parse_u64(r[2]) ?? 0), ink(INK2)) }
+    }
+}
+
+/// How long each panel's query took, there and back.
+priv fn timings(mut g: terminal.Grid, m: Model, b: Box) {
+    title(mut g, b, "Query ms", "now   p50   p99")
+    for i in 0..std.num.min(PANELS.len(), b.h - 2) {
+        let t: view Vec<u64> = m.times[i]
+        let y = b.y + 1 + i
+        let _ = put(mut g, b.x, y, b.w - 17, PANEL_NAMES[i], ink(INK))
+        if t.len() == 0 { continue }
+        right(mut g, b.x + b.w - 17, y, 5, millis(t[t.len() - 1]), ink(INK))
+        right(mut g, b.x + b.w - 11, y, 5, millis(at_rank(t, 0.5)), ink(INK2))
+        right(mut g, b.x + b.w - 5, y, 5, millis(at_rank(t, 0.99)), ink(INK2))
+    }
+    if m.error.len() > 0 { let _ = put(mut g, b.x, b.y + b.h - 1, b.w, "✗ ${m.error}", ink(BAD)) }
+}
+
+/// The result of a typed query, as a table.
+priv fn answer(mut g: terminal.Grid, m: Model, b: Box) {
+    if m.answer is .Some(a) {
+        let note = if m.running { "running…" } else if a.ok { "${commas(a.rows)} rows · ${millis(a.ns)} ms" } else { "${millis(a.ns)} ms" }
+        let n = note.str_width()
+        let room = b.w - n - 2
+        let _ = put(mut g, b.x, b.y, room, a.sql, bold(INK))
+        if a.sql.str_width() > room { let _ = put(mut g, b.x + room - 1, b.y, 1, "…", bold(INK)) }
+        right(mut g, b.x, b.y, b.w, note, ink(INK2))
+        if !a.ok { for i in 0..a.lines.len() { let _ = put(mut g, b.x, b.y + 1 + i, b.w, "✗ ${a.lines[i][0]}", ink(BAD)) }; return }
+        let widths = Vec.new<u64>()
+        for i in 0..std.num.min(a.lines.len(), b.h - 1) { for j in 0..a.lines[i].len() {
+            if j == widths.len() { widths.push(0) }
+            widths[j] = std.num.max(widths[j], a.lines[i][j].str_width())
+        } }
+        for i in 0..std.num.min(a.lines.len(), b.h - 1) {
+            if i + 2 == b.h && a.rows > i + 1 { let _ = put(mut g, b.x, b.y + 1 + i, b.w, "… ${commas(a.rows - i)} more rows", ink(INK2)); break }
+            let x = b.x
+            for j in 0..a.lines[i].len() {
+                if x + widths[j] > b.x + b.w { let _ = put(mut g, std.num.min(x, b.x + b.w - 1), b.y + 1 + i, 1, "…", ink(INK2)); break }
+                right(mut g, x, b.y + 1 + i, widths[j], a.lines[i][j], ink(INK))
+                x = x + widths[j] + 3
+            }
+        }
+        return
+    }
+    title(mut g, b, "Ask in SQL", "")
+    let help: [str; 4] = [
+        "Table events: ts (ms), user, kind, country, dur (ms), price",
+        "SELECT country, count() AS c, avg(price) FROM events GROUP BY country ORDER BY c DESC LIMIT 5",
+        "SELECT user, sum(price) AS s FROM events WHERE kind = 3 GROUP BY user ORDER BY s DESC LIMIT 5",
+        "SELECT kind, quantileExact(0.99)(dur), uniqExact(user) FROM events GROUP BY kind ORDER BY kind",
+    ]
+    for i in 0..std.num.min(4, b.h - 1) { let _ = put(mut g, b.x, b.y + 1 + i, b.w, help[i], ink(INK2)) }
+}
+
+priv fn footer(mut g: terminal.Grid, m: Model, ui: Ui) {
+    let y = g.rows - 1
+    if ui.input is .Some(s) {
+        let x = 1 + put(mut g, 1, y, 6, "SQL> ", bold(BLUE))
+        // Show the end of a long query, where the cursor is.
+        let room = g.cols - x - 2
+        let t = s.clone()
+        while t.str_width() > room { let k: u64 = 1; while k < t.len() && !t.is_char_boundary(k) { k = k + 1 }; t = t[k..].clone() }
+        let n = put(mut g, x, y, room, t, ink(INK))
+        terminal.set_cursor(mut g, x + n, y, true)
+        return
+    }
+    let keys = if m.answer is .Some(_) || m.running { "esc back   / edit query   q quit" } else { "w window   k kind   / ask in SQL   p ${if m.paused { "resume" } else { "pause" }}   q quit" }
+    let _ = put(mut g, 1, y, g.cols - 2, keys, ink(INK2))
+}

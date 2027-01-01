@@ -1,0 +1,461 @@
+namespace engine
+
+// The text form of the analyses: one line in, tab-separated lines out.
+//
+//   metrics
+//   report events,users,revenue [by day|week|month|hour|weekday|country|kind] [compare]
+//   funnel view>cart>purchase [within=7d]
+//   retention [period=week] [periods=8] [first=signup] [return=any]
+//   sessions [gap=30m]
+//   paths [gap=30m] [top=10]
+//   rfm
+//   segment <condition>
+//
+// All but `metrics` take from=, to= (a date or epoch ms; `to` is exclusive), last=<duration>,
+// country=<0-255> and a trailing `where <condition>`; `report` also takes kind=.
+// A condition is `did EVENT [>= N] [in Nd]` or `spent >= N [in Nd]`, joined with and, or, not, ().
+
+const METRICS: [str; 13] = [
+    "events", "users", "sessions", "orders", "buyers", "revenue", "refunds", "net_revenue",
+    "aov", "arpu", "conversion", "avg_duration", "events_per_user",
+]
+
+const ABOUT: [str; 13] = [
+    "additive\tevents",
+    "distinct\tusers with an event",
+    "additive\tsessions started, after 30 minutes without an event",
+    "additive\tpurchases",
+    "distinct\tusers with a purchase",
+    "additive\tsum of purchase prices",
+    "additive\tsum of refund prices",
+    "additive\trevenue less refunds",
+    "ratio\trevenue per order",
+    "ratio\trevenue per user",
+    "ratio\tpercent of users who bought",
+    "ratio\taverage dur of an event, ms",
+    "ratio\tevents per user",
+]
+
+/// A metric's value as `(negative, numerator, denominator)`, so that it can be printed exactly.
+priv fn value(m: u64, c: Cell) -> (bool, u64, u64) {
+    match m {
+        0 => (false, c.events, 1),
+        1 => (false, c.users, 1),
+        2 => (false, c.sessions, 1),
+        3 => (false, c.orders, 1),
+        4 => (false, c.buyers, 1),
+        5 => (false, c.revenue, 1),
+        6 => (false, c.refunds, 1),
+        7 => if c.revenue >= c.refunds { (false, c.revenue - c.refunds, 1) } else { (true, c.refunds - c.revenue, 1) },
+        8 => (false, c.revenue, c.orders),
+        9 => (false, c.revenue, c.users),
+        10 => (false, c.buyers * 100, c.users),
+        11 => (false, c.duration, c.events),
+        _ => (false, c.events, c.users),
+    }
+}
+
+priv fn cell_text(m: u64, c: Cell) -> str {
+    let (neg, num, den) = value(m, c)
+    let text = if m < 8 { "${num}" } else { ratio_text(num, den) }
+    if neg { "-${text}" } else { text }
+}
+
+/// The change from `was` to `now` in percent, to one decimal.
+priv fn change_text(m: u64, now: Cell, was: Cell) -> str {
+    let (an, a, ad) = value(m, now)
+    let (bn, b, bd) = value(m, was)
+    if b == 0 || ad == 0 || bd == 0 { return "-" }
+    let x = a.to_f64() / ad.to_f64() * (if an { -1.0 } else { 1.0 })
+    let y = b.to_f64() / bd.to_f64() * (if bn { -1.0 } else { 1.0 })
+    let size = if y < 0.0 { 0.0 - y } else { y }
+    let raw = (x - y) / size * 100.0
+    // Data can make a change too big to print exactly.
+    let pct = if raw > 1000000000000.0 { 1000000000000.0 } else if raw < -1000000000000.0 { -1000000000000.0 } else { raw }
+    let tenths = ((if pct < 0.0 { 0.0 - pct } else { pct }) * 10.0 + 0.5).to_u64()
+    let sign = if pct < 0.0 && tenths > 0 { "-" } else { "+" }
+    "${sign}${tenths / 10}.${tenths % 10}%"
+}
+
+// ---- Parsing ----
+
+priv fn words(line: str) -> Vec<str> {
+    let spaced = line.replace("\n", " ").replace("\t", " ").replace("\r", " ").replace("(", " ( ").replace(")", " ) ").replace(">=", " >= ")
+    let out = Vec.new<str>()
+    for w in spaced.split(" ") { if w.len() > 0 { out.push(w.clone()) } }
+    out
+}
+
+priv fn number(s: str) -> u64 fails { AnalyticsError } {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n ?? fail AnalyticsError { what: "expected a number, not ${s}" }
+}
+
+/// `30s`, `5m`, `2h` or `7d`, in ms.
+priv fn duration(s: str) -> u64 fails { AnalyticsError } {
+    let unit: u64 = if s.ends_with("s") { SECOND_MS } else if s.ends_with("m") { 60000 } else if s.ends_with("h") { HOUR_MS } else if s.ends_with("d") { DAY_MS } else { 0 }
+    if unit == 0 { fail AnalyticsError { what: "a duration is like 30s, 5m, 2h or 7d, not ${s}" } }
+    let digits: view str = s[0..s.len() - 1]
+    let n = number(digits)?
+    if n > 100000 { fail AnalyticsError { what: "${s} is too long" } }
+    n * unit
+}
+
+priv fn date(s: str) -> u64 fails { AnalyticsError } {
+    if !s.contains("-") {
+        let ms = number(s)?
+        if ms > MAX_TS { fail AnalyticsError { what: "${s} is after 2100" } }
+        return ms
+    }
+    let p = s.split("-")
+    if p.len() != 3 { fail AnalyticsError { what: "a date is like 2026-01-31, not ${s}" } }
+    let y = number(p[0])?
+    let m = number(p[1])?
+    let d = number(p[2])?
+    if y < 1970 || y > 2099 || m < 1 || m > 12 || d < 1 || d > 31 { fail AnalyticsError { what: "no such date: ${s}" } }
+    let days = days_from_civil(y, m, d)
+    let (_, back, _) = civil_from_days(days)
+    if back != m { fail AnalyticsError { what: "no such date: ${s}" } }
+    days * DAY_MS
+}
+
+const MAX_OPS: u64 = 64
+const MAX_NESTING: u64 = 32
+
+priv struct Cursor { words: Vec<str>, at: u64, ops: Vec<Term> }
+
+priv fn peek(c: Cursor) -> str { if c.at < c.words.len() { c.words[c.at].clone() } else { "" } }
+priv fn take(mut c: Cursor) -> str { let w = peek(c); c.at = c.at + 1; w }
+priv fn push_op(mut c: Cursor, op: Term) fails { AnalyticsError } {
+    if c.ops.len() >= MAX_OPS { fail AnalyticsError { what: "the condition is too long" } }
+    c.ops.push(op)
+}
+
+priv fn or_expr(mut c: Cursor, depth: u64) fails { AnalyticsError } {
+    and_expr(mut c, depth)?
+    while peek(c) == "or" { let _ = take(mut c); and_expr(mut c, depth)?; push_op(mut c, Term.Or)? }
+}
+
+priv fn and_expr(mut c: Cursor, depth: u64) fails { AnalyticsError } {
+    term(mut c, depth)?
+    while peek(c) == "and" { let _ = take(mut c); term(mut c, depth)?; push_op(mut c, Term.And)? }
+}
+
+priv fn term(mut c: Cursor, depth: u64) fails { AnalyticsError } {
+    if depth >= MAX_NESTING { fail AnalyticsError { what: "the condition is nested too deeply" } }
+    let w = take(mut c)
+    match w {
+        "not" => { term(mut c, depth + 1)?; push_op(mut c, Term.Not)? }
+        "(" => {
+            or_expr(mut c, depth + 1)?
+            if take(mut c) != ")" { fail AnalyticsError { what: "missing )" } }
+        }
+        "did" => {
+            let kind = kind_of(take(mut c))?
+            let least: u64 = 1
+            if peek(c) == ">=" { let _ = take(mut c); least = number(take(mut c))? }
+            let days = lookback(mut c)?
+            push_op(mut c, Term.Did { kind, least, days })?
+        }
+        "spent" => {
+            if take(mut c) != ">=" { fail AnalyticsError { what: "write spent >= N" } }
+            let least = number(take(mut c))?
+            let days = lookback(mut c)?
+            push_op(mut c, Term.Spent { least, days })?
+        }
+        _ => fail AnalyticsError { what: "expected did, spent, not or (, not '${w}'" },
+    }
+}
+
+priv fn lookback(mut c: Cursor) -> u64 fails { AnalyticsError } {
+    if peek(c) != "in" { return 0 }
+    let _ = take(mut c)
+    let ms = duration(take(mut c))?
+    if ms < DAY_MS || ms % DAY_MS != 0 { fail AnalyticsError { what: "look back a whole number of days, like in 30d" } }
+    ms / DAY_MS
+}
+
+priv fn condition(words: Vec<str>) -> Vec<Term> fails { AnalyticsError } {
+    let c = Cursor { words: words.clone(), at: 0, ops: Vec.new<Term>() }
+    or_expr(mut c, 0)?
+    if c.at < c.words.len() { fail AnalyticsError { what: "unexpected '${peek(c)}' in the condition" } }
+    c.ops.clone()
+}
+
+/// A command split into its parts.
+priv struct Request {
+    verb: str,
+    /// The metric list or funnel steps.
+    what: str,
+    by: str,
+    compare: bool,
+    options: Map<str, str>,
+    within: Vec<Term>,
+}
+
+const OPTIONS: [str; 12] = ["from", "to", "last", "country", "kind", "within", "period", "periods", "first", "return", "gap", "top"]
+
+/// The options each verb takes besides from, to, last and country.
+priv fn allowed(verb: str, key: str) -> bool {
+    match key {
+        "from" | "to" | "last" | "country" => true,
+        "kind" => verb == "report",
+        "within" => verb == "funnel",
+        "period" | "periods" | "first" | "return" => verb == "retention",
+        "gap" => verb == "sessions" || verb == "paths",
+        "top" => verb == "paths",
+        _ => false,
+    }
+}
+
+priv fn parse(line: str) -> Request fails { AnalyticsError } {
+    let w = words(line)
+    if w.len() == 0 { fail AnalyticsError { what: "empty command" } }
+    let r = Request { verb: w[0].clone(), what: "", by: "", compare: false, options: Map.new<str, str>(), within: Vec.new<Term>() }
+    match r.verb {
+        "metrics" | "report" | "funnel" | "retention" | "sessions" | "paths" | "rfm" | "segment" => (),
+        _ => fail AnalyticsError { what: "unknown command ${w[0]}; try metrics, report, funnel, retention, sessions, paths, rfm or segment" },
+    }
+    let i: u64 = 1
+    if r.verb == "report" || r.verb == "funnel" {
+        if i >= w.len() { fail AnalyticsError { what: "${w[0]} needs a list of metrics or steps" } }
+        r.what = w[i].clone()
+        i = i + 1
+    }
+    while i < w.len() {
+        let x = w[i].clone()
+        if x == "where" || (r.verb == "segment" && (x == "did" || x == "spent" || x == "not" || x == "(")) {
+            let rest = Vec.new<str>()
+            let j = if x == "where" { i + 1 } else { i }
+            while j < w.len() { rest.push(w[j].clone()); j = j + 1 }
+            r.within = condition(rest)?
+            break
+        }
+        if x == "compare" && r.verb == "report" { r.compare = true; i = i + 1; continue }
+        if x == "by" && r.verb == "report" && i + 1 < w.len() { r.by = w[i + 1].clone(); i = i + 2; continue }
+        // `>= N` was split apart above, so an option is always a single word.
+        let at = x.find("=") catch { std.NotFound {} => fail AnalyticsError { what: "unexpected '${x}'" } }
+        let pair = x.split("=")
+        if !allowed(r.verb, pair[0]) { fail AnalyticsError { what: "${w[0]} has no option ${pair[0]}=" } }
+        let val: view str = x[at + 1..]
+        r.options.insert(pair[0].clone(), val.to_owned())
+        i = i + 1
+    }
+    if r.verb == "segment" && r.within.len() == 0 { fail AnalyticsError { what: "segment needs a condition, like: segment did purchase in 30d" } }
+    r
+}
+
+priv fn option(r: Request, key: str) -> Option<str> {
+    for k in r.options.keys_view() { if k == key { return .Some(r.options.get(k) ?? "") } }
+    .None
+}
+
+priv fn scope_of(r: Request, now: u64) -> Scope fails { AnalyticsError } {
+    let s = Scope.all(now)
+    s.within = r.within.clone()
+    if option(r, "from") is .Some(x) { s.from = date(x)? }
+    if option(r, "to") is .Some(x) { s.to = date(x)? }
+    if option(r, "last") is .Some(x) {
+        if option(r, "from") is .Some(_) || option(r, "to") is .Some(_) { fail AnalyticsError { what: "use last= or from= and to=, not both" } }
+        let len = duration(x)?
+        s.to = now
+        s.from = if len > now { 0u64 } else { now - len }
+    }
+    if option(r, "country") is .Some(x) {
+        s.country = number(x)?
+        if s.country > 255 { fail AnalyticsError { what: "a country is 0 to 255" } }
+    }
+    if s.from > s.to { fail AnalyticsError { what: "from is after to" } }
+    s
+}
+
+priv fn dimension(by: str) -> Dimension fails { AnalyticsError } {
+    match by {
+        "" => Dimension.Total,
+        "hour" => Dimension.Time(Period.Hour),
+        "day" => Dimension.Time(Period.Day),
+        "week" => Dimension.Time(Period.Week),
+        "month" => Dimension.Time(Period.Month),
+        "weekday" => Dimension.Weekday,
+        "country" => Dimension.Country,
+        "kind" => Dimension.Kind,
+        _ => fail AnalyticsError { what: "can't group by ${by}; use hour, day, week, month, weekday, country or kind" },
+    }
+}
+
+const WEEKDAYS: [str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+priv fn label(key: u64, by: Dimension) -> str {
+    match by {
+        Dimension.Total => "total",
+        Dimension.Time(p) => period_label(key, p),
+        Dimension.Weekday => WEEKDAYS[key].clone(),
+        Dimension.Country => "${key}",
+        Dimension.Kind => kind_name(key),
+    }
+}
+
+// ---- Running ----
+
+/// A report with more rows than this is refused.
+const MAX_LINES: u64 = 100000
+
+/// Runs one command over `t`.
+pub fn run_analytics(t: Table, line: str) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+    let r = parse(line)?
+    let now = data_end(t)
+    let s = scope_of(r, now)?
+    match r.verb {
+        "metrics" => {
+            let o = "metric\taggregation\tmeaning\n"
+            for i in 0..13u64 { o.push("${METRICS[i]}\t${ABOUT[i]}\n") }
+            o
+        }
+        "report" => run_report(t, r, s)?,
+        "funnel" => run_funnel(t, r, s)?,
+        "retention" => run_retention(t, r, s)?,
+        "sessions" => run_sessions(t, s, gap_of(r)?),
+        "paths" => {
+            let top = if option(r, "top") is .Some(x) { number(x)? } else { 10u64 }
+            run_paths(t, s, gap_of(r)?, top)
+        }
+        "rfm" => {
+            let o = "group\tusers\torders\trevenue\tavg_days_since_purchase\n"
+            for g in rfm(t, s) { o.push("${g.name}\t${g.users}\t${g.orders}\t${g.revenue}\t${ratio_text(g.recency_days, g.users)}\n") }
+            o
+        }
+        _ => {
+            let (hit, all, revenue) = segment(t, s)
+            "users\tof\tpercent\trevenue\n${hit}\t${all}\t${percent_text(hit, all)}\t${revenue}\n"
+        }
+    }
+}
+
+priv fn gap_of(r: Request) -> u64 fails { AnalyticsError } {
+    if option(r, "gap") is .Some(x) { duration(x)? } else { SESSION_GAP_MS }
+}
+
+priv fn row(name: str, metrics: Vec<u64>, c: Cell) -> str {
+    let o = name.clone()
+    for m in metrics { o.push("\t${cell_text(m, c)}") }
+    o.push("\n")
+    o
+}
+
+priv fn run_report(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+    let metrics = Vec.new<u64>()
+    let o = if r.by.len() == 0 { "range" } else { r.by.clone() }
+    for name in r.what.split(",") {
+        let found = false
+        for i in 0..13u64 { if METRICS[i] == name { metrics.push(i); found = true } }
+        if !found { fail AnalyticsError { what: "unknown metric ${name}; see the metrics command" } }
+        if metrics.len() > 13 { fail AnalyticsError { what: "too many metrics" } }
+        o.push("\t${name}")
+    }
+    o.push("\n")
+    let by = dimension(r.by)?
+    let kinds = Vec.filled<bool>(256, true)
+    if option(r, "kind") is .Some(x) {
+        let want = kind_of(x)?
+        // Anything about purchases, refunds or sessions would mislead once other events are gone.
+        for m in metrics { if m != 0 && m != 1 && m != 11 && m != 12 {
+            fail AnalyticsError { what: "with kind= use events, users, avg_duration or events_per_user" }
+        } }
+        for k in 0..256u64 { kinds[k] = k == want }
+    }
+    let (rows, total) = report(t, s, by, kinds.clone())
+    if by != Dimension.Total {
+        if rows.len() > MAX_LINES { fail AnalyticsError { what: "more than ${MAX_LINES} rows; narrow the range or group by something coarser" } }
+        for (key, c) in rows { o.push(row(label(key, by), metrics, c)) }
+    }
+    o.push(row("total", metrics, total))
+    if r.compare {
+        if s.from == 0 || s.to == std.u64.MAX || s.to <= s.from { fail AnalyticsError { what: "compare needs a range: last= or from= and to=" } }
+        let len = s.to - s.from
+        if len > s.from { fail AnalyticsError { what: "the previous period would start before 1970" } }
+        let before = Scope { from: s.from - len, to: s.from, country: s.country, within: s.within.clone(), now: s.now }
+        let (_, was) = report(t, before, Dimension.Total, kinds)
+        o.push(row("previous", metrics, was))
+        o.push("change")
+        for m in metrics { o.push("\t${change_text(m, total, was)}") }
+        o.push("\n")
+    }
+    o
+}
+
+priv fn run_funnel(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+    let steps = Vec.new<u64>()
+    for name in r.what.split(">") { steps.push(kind_of(name)?) }
+    if steps.len() < 2 || steps.len() > 10 { fail AnalyticsError { what: "a funnel has 2 to 10 steps, like view>cart>purchase" } }
+    let window = if option(r, "within") is .Some(x) { duration(x)? } else { 7 * DAY_MS }
+    let (reached, median) = funnel(t, s, steps.clone(), window)
+    let o = "step\tevent\tusers\tpercent_of_first\tpercent_of_previous\n"
+    for i in 0..steps.len() {
+        let prev = if i == 0 { reached[0] } else { reached[i - 1] }
+        o.push("${i + 1}\t${kind_name(steps[i])}\t${reached[i]}\t${percent_text(reached[i], reached[0])}\t${percent_text(reached[i], prev)}\n")
+    }
+    if median is .Some(ms) { o.push("median_seconds_to_finish\t${ratio_text(ms, SECOND_MS)}\n") }
+    o
+}
+
+priv fn run_retention(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+    let name = option(r, "period") ?? "week"
+    let by = match name {
+        "day" => Period.Day,
+        "week" => Period.Week,
+        "month" => Period.Month,
+        _ => fail AnalyticsError { what: "period is day, week or month" },
+    }
+    let periods = if option(r, "periods") is .Some(x) { number(x)? } else { 8u64 }
+    if periods < 1 || periods > 60 { fail AnalyticsError { what: "periods is 1 to 60" } }
+    let first = event_or_any(option(r, "first") ?? "any")?
+    let again = event_or_any(option(r, "return") ?? "any")?
+    let o = "cohort\tusers"
+    for l in 1..=periods { o.push("\t${name}_${l}") }
+    o.push("\n")
+    // The newest period there is data for. Later ones haven't happened yet.
+    let newest = if s.now == 0 { 0u64 } else { period_index(s.now - 1, by) }
+    for c in retention(t, s, by, periods, first, again) {
+        o.push("${period_label(c.period, by)}\t${c.size}")
+        for l in 1..=periods { o.push(if c.period + l > newest { "\t-" } else { "\t${percent_text(c.back[l - 1], c.size)}" }) }
+        o.push("\n")
+    }
+    o
+}
+
+priv fn event_or_any(s: str) -> u64 fails { AnalyticsError } { if s == "any" { 256u64 } else { kind_of(s)? } }
+
+priv fn run_sessions(t: Table, s: Scope, gap: u64) -> str needs { std.tasks.Tasks } {
+    let x = sessions(t, s, gap)
+    let median = if x.lengths.len() == 0 { 0u64 } else { x.lengths[x.lengths.len() / 2] }
+    let o = "measure\tvalue\n"
+    o.push("sessions\t${x.sessions}\nusers\t${x.users}\n")
+    o.push("sessions_per_user\t${ratio_text(x.sessions, x.users)}\n")
+    o.push("events_per_session\t${ratio_text(x.events, x.sessions)}\n")
+    o.push("avg_seconds\t${ratio_text(x.length, x.sessions * SECOND_MS)}\n")
+    o.push("median_seconds\t${ratio_text(median, SECOND_MS)}\n")
+    o.push("bounce_percent\t${percent_text(x.bounces, x.sessions)}\n")
+    o.push("purchase_percent\t${percent_text(x.converted, x.sessions)}\n")
+    for k in 0..256u64 { if x.entries[k] > 0 { o.push("entry_${kind_name(k)}\t${x.entries[k]}\n") } }
+    o
+}
+
+priv fn run_paths(t: Table, s: Scope, gap: u64, top: u64) -> str needs { std.tasks.Tasks } {
+    let x = sessions(t, s, gap)
+    let out_of = Vec.filled<u64>(256, 0)
+    let found = Vec.new<(u64, u64)>()
+    for i in 0..x.steps.len() { if x.steps[i] > 0 {
+        out_of[i / 257] = out_of[i / 257] + x.steps[i]
+        // Sorting by (how far below the maximum, index) puts the most common first.
+        found.push((std.u64.MAX - x.steps[i], i))
+    } }
+    found.sort()
+    let o = "from\tto\ttimes\tpercent_of_from\n"
+    for i in 0..std.num.min(top, found.len()) {
+        let at = found[i].1
+        let n = x.steps[at]
+        let to = if at % 257 == EXIT { "(end)" } else { kind_name(at % 257) }
+        o.push("${kind_name(at / 257)}\t${to}\t${n}\t${percent_text(n, out_of[at / 257])}\n")
+    }
+    o
+}

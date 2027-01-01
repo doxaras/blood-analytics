@@ -1,0 +1,93 @@
+namespace engine
+
+test "every bit width survives packing" {
+    for w in 0..=32u64 {
+        // 1,300 values: two full groups and a partial one, always with the extremes present.
+        let top = if w == 0 { 0u64 } else { std.u64.MAX >> (64 - w) }
+        let v = Vec.new<u32>()
+        for i in 0..1300u64 { v.push((if i % 7 == 0 { top } else { mix64(i * 99 + w) & top }).to_u32()) }
+        let out = std.bytes.Bytes.new()
+        pack32(v, w, mut out)
+        assert out.len() == 3 * w * 64
+        let back = Vec.filled<u32>(1536, 0)
+        for g in 0..3u64 { unpack32(out, g * w * 64, w, 0, mut back, g * 512) }
+        for i in 0..1300u64 { assert back[i] == v[i] }
+        if w <= 8 {
+            let v8 = Vec.new<u8>()
+            for x in v { v8.push(x.to_u8()) }
+            let out8 = std.bytes.Bytes.new()
+            pack8(v8, w, mut out8)
+            assert out8.len() == 3 * w * 64
+            let back8 = Vec.filled<u8>(1536, 0)
+            for g in 0..3u64 { unpack8(out8, g * w * 64, w, 0, mut back8, g * 512) }
+            for i in 0..1300u64 { assert back8[i] == v8[i] }
+        }
+    }
+}
+
+/// A chunk with the given timestamps, and extreme values in the other columns.
+priv fn chunk_with(ts: Vec<u64>) -> Chunk {
+    let c = gen_chunk(0, 0, 1)
+    for i in 0..ts.len() {
+        c.ts.push_u64_le(ts[i])
+        c.user.push_u32_le(if i % 2 == 0 { 0u32 } else { std.u32.MAX })
+        c.kind.push_byte(if i % 3 == 0 { 255u8 } else { 0u8 })
+        c.country.push_byte(200)
+        c.dur.push_u32_le(4000000000)
+        c.price.push_u32_le((i * 1000).to_u32())
+    }
+    c
+}
+
+priv fn check_table(ts: Vec<u64>) {
+    let c = chunk_with(ts)
+    // A nonzero start, as when appending to a file.
+    let p = encode(c, 100)
+    let data = Vec.filled<u8>(100, 9)
+    data.push_bytes(p.data)
+    let t = table_of(data, p.index)
+    assert t.rows == ts.len()
+    let at: u64 = 0
+    let a = Vec.filled<u32>(CHUNK, 0)
+    let k8 = Vec.filled<u8>(CHUNK, 0)
+    for b in 0..blocks(t) {
+        let n = block_rows(t, b)
+        let got = block_ts(t, b)
+        assert got.len() == n
+        for i in 0..n { assert got[i] == ts[at + i] }
+        for (col, raw) in [(USER, c.user.view_of()), (DUR, c.dur.view_of()), (PRICE, c.price.view_of())] {
+            for i in 0..n {
+                if i % CHUNK == 0 { chunk32(t, b, col, i / CHUNK, mut a) }
+                assert a[i % CHUNK] == u32_at(raw, at + i)
+            }
+        }
+        for (col, raw) in [(KIND, c.kind.view_of()), (COUNTRY, c.country.view_of())] {
+            for i in 0..n {
+                if i % CHUNK == 0 { chunk8(t, b, col, i / CHUNK, mut k8) }
+                assert k8[i % CHUNK] == raw[at + i]
+            }
+        }
+        at = at + n
+    }
+    assert at == ts.len()
+}
+
+test "tables survive packing: jitter, repeats, one row, huge gaps" {
+    let jitter = Vec.new<u64>()
+    let x: u64 = 1764547200000
+    for i in 0..70000u64 { x = x + mix64(i) % 5000; jitter.push(x) }
+    check_table(jitter)
+    let same = Vec.filled<u64>(5000, 1764547200000)
+    check_table(same)
+    let one = Vec.new<u64>()
+    one.push(42)
+    check_table(one)
+    // Steps wider than 32 bits fall back to raw timestamps.
+    let gaps = Vec.new<u64>()
+    for i in 0..600u64 { gaps.push(i * i * 100000000000) }
+    check_table(gaps)
+    // The 65,537th row starts a one-row block.
+    let edge = Vec.new<u64>()
+    for i in 0..65537u64 { edge.push(i) }
+    check_table(edge)
+}

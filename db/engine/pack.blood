@@ -1,0 +1,273 @@
+namespace engine
+
+// Bit-packed blocks. A block holds up to 65,536 rows of every column. Each column stores
+// `value - base` in `width` bits, in groups of 512 values laid out in vertical SIMD lanes, so a
+// group unpacks with whole-vector shifts and any group can be read on its own. Timestamps store
+// the step from the previous row instead, or raw u64 if the steps do not fit in 32 bits.
+
+pub const GROUP: u64 = 512
+/// Values decoded at a time: 8 groups, small enough for L1 cache.
+pub const CHUNK: u64 = 4096
+pub const CHUNK_GROUPS: u64 = 8
+
+pub const TS: u64 = 0
+pub const USER: u64 = 1
+pub const KIND: u64 = 2
+pub const COUNTRY: u64 = 3
+pub const DUR: u64 = 4
+pub const PRICE: u64 = 5
+
+/// Index entry per block, all little-endian u64: rows; min and max of ts, dur and price;
+/// then offset, base, step and width of each of the six columns; then the length of the block's
+/// data (low 32 bits) and its crc32c (high 32 bits).
+pub const ENTRY: u64 = 256
+pub const RAW: u64 = 64
+
+pub struct Packed { data: std.bytes.Bytes, index: std.bytes.Bytes }
+
+/// Blocks from `split` on keep their data in `tail` instead: rows not in data.pak yet.
+pub struct Table { rows: u64, data: view [u8], index: view [u8], tail: view [u8], split: u64 }
+
+pub fn table_of(data: [u8], index: [u8]) -> Table { table_with_tail(data, index, index.len() / ENTRY, data) }
+
+pub fn table_with_tail(data: [u8], index: [u8], split: u64, tail: [u8]) -> Table {
+    let nb = index.len() / ENTRY
+    let rows: u64 = 0
+    for b in 0..nb { rows = rows + std.bytes.load_u64_le(index, b * ENTRY) }
+    Table { rows, data, index, tail, split }
+}
+
+pub fn blocks(t: Table) -> u64 {
+    // `t.index.len()` directly on the field hits a compiler bug in Blood 0.0.28 (invalid_bir).
+    let index: [u8] = t.index
+    index.len() / ENTRY
+}
+@inline(always) pub fn block_rows(t: Table, b: u64) -> u64 { std.bytes.load_u64_le(t.index, b * ENTRY) }
+/// `k`: 0 and 1 are ts min and max, 2 and 3 dur, 4 and 5 price.
+@inline(always) pub fn zone(t: Table, b: u64, k: u64) -> u64 { std.bytes.load_u64_le(t.index, b * ENTRY + 8 + k * 8) }
+@inline(always) pub fn meta(t: Table, b: u64, c: u64, f: u64) -> u64 { std.bytes.load_u64_le(t.index, b * ENTRY + 56 + c * 32 + f * 8) }
+
+/// Whether block `b`'s data still matches its checksum.
+pub fn block_ok(t: Table, b: u64) -> bool {
+    let x = std.bytes.load_u64_le(t.index, b * ENTRY + 248)
+    let at = meta(t, b, TS, 0)
+    let end = at + (x & 0xffffffff)
+    let data: [u8] = if b < t.split { t.data } else { t.tail }
+    end <= data.len() && std.hash.crc32c(data[at..end]).to_u64() == x >> 32
+}
+
+pub fn bits_for(x: u64) -> u64 { 64 - std.u64.leading_zeros(x) }
+
+priv fn low_mask(w: u64) -> u64 { if w == 0 { 0u64 } else { std.u64.MAX >> (64 - w) } }
+
+// ---- Encoding ----
+
+/// Packs `vals` (each below `2^w`, `w <= 32`) into whole groups of 16 lanes of u32, zero-padded.
+pub fn pack32(vals: [u32], w: u64, mut out: std.bytes.Bytes) {
+    let words = Vec.filled<u32>(w * 16, 0)
+    let at: u64 = 0
+    while at < vals.len() {
+        for x in 0..words.len() { words[x] = 0 }
+        for i in 0..std.num.min(GROUP, vals.len() - at) {
+            let bit = i / 16 * w
+            let wide = vals[at + i].to_u64() << (bit & 31)
+            let j = bit / 32 * 16 + i % 16
+            if w > 0 { words[j] = words[j] | (wide & 0xffffffff).to_u32() }
+            if (wide >> 32) != 0 { words[j + 16] = words[j + 16] | (wide >> 32).to_u32() }
+        }
+        for x in words { out.push_u32_le(x) }
+        at = at + GROUP
+    }
+}
+
+/// Packs `vals` (each below `2^w`, `w <= 8`) into whole groups of 64 lanes of u8, zero-padded.
+pub fn pack8(vals: [u8], w: u64, mut out: std.bytes.Bytes) {
+    let words = Vec.filled<u8>(w * 64, 0)
+    let at: u64 = 0
+    while at < vals.len() {
+        for x in 0..words.len() { words[x] = 0 }
+        for i in 0..std.num.min(GROUP, vals.len() - at) {
+            let bit = i / 64 * w
+            let wide = vals[at + i].to_u32() << (bit & 7).to_u32()
+            let j = bit / 8 * 64 + i % 64
+            if w > 0 { words[j] = words[j] | (wide & 0xff).to_u8() }
+            if (wide >> 8) != 0 { words[j + 64] = words[j + 64] | (wide >> 8).to_u8() }
+        }
+        out.push_bytes(words)
+        at = at + GROUP
+    }
+}
+
+priv fn encode32(d: [u8], lo: u64, hi: u64, mut out: Packed) -> (u64, u64) {
+    let a: u32 = std.u32.MAX
+    let z: u32 = 0
+    for i in lo..hi { let v = u32_at(d, i); a = std.num.min(a, v); z = std.num.max(z, v) }
+    let w = bits_for((z - a).to_u64())
+    let v = Vec.with_capacity<u32>(hi - lo)
+    for i in lo..hi { v.push(u32_at(d, i) - a) }
+    entry(mut out, a.to_u64(), 0, w)
+    pack32(v, w, mut out.data)
+    (a.to_u64(), z.to_u64())
+}
+
+priv fn encode8(d: [u8], lo: u64, hi: u64, mut out: Packed) {
+    let a: u8 = 255
+    let z: u8 = 0
+    for i in lo..hi { a = std.num.min(a, d[i]); z = std.num.max(z, d[i]) }
+    let w = bits_for((z - a).to_u64())
+    let v = Vec.with_capacity<u8>(hi - lo)
+    for i in lo..hi { v.push(d[i] - a) }
+    entry(mut out, a.to_u64(), 0, w)
+    pack8(v, w, mut out.data)
+}
+
+/// `d` must be sorted.
+priv fn encode_ts(d: [u8], lo: u64, hi: u64, mut out: Packed) {
+    let a: u64 = std.u64.MAX
+    let z: u64 = 0
+    for i in lo + 1..hi { let s = u64_at(d, i) - u64_at(d, i - 1); a = std.num.min(a, s); z = std.num.max(z, s) }
+    if hi - lo < 2 { a = 0 }
+    let w = bits_for(z - a)
+    if w > 32 {
+        entry(mut out, u64_at(d, lo), 0, RAW)
+        out.data.push_bytes(d[lo * 8..hi * 8])
+        return
+    }
+    let v = Vec.with_capacity<u32>(hi - lo)
+    v.push(0)
+    for i in lo + 1..hi { v.push((u64_at(d, i) - u64_at(d, i - 1) - a).to_u32()) }
+    entry(mut out, u64_at(d, lo), a, w)
+    pack32(v, w, mut out.data)
+}
+
+priv fn entry(mut out: Packed, base: u64, step: u64, w: u64) {
+    out.index.push_u64_le(out.data.len())
+    out.index.push_u64_le(base)
+    out.index.push_u64_le(step)
+    out.index.push_u64_le(w)
+}
+
+/// Encodes raw rows. Offsets in the index start at `data_at`, where the data will be appended.
+pub fn encode(c: Chunk, data_at: u64) -> Packed {
+    let out = Packed { data: std.bytes.Bytes.with_capacity(c.kind.len() * 9), index: std.bytes.Bytes.with_capacity(ENTRY * 16) }
+    let lo: u64 = 0
+    while lo < c.kind.len() {
+        let hi = std.num.min(lo + BLOCK, c.kind.len())
+        let start = out.index.len()
+        let from = out.data.len()
+        out.index.push_u64_le(hi - lo)
+        for _ in 0..6u64 { out.index.push_u64_le(0) }
+        encode_ts(c.ts, lo, hi, mut out)
+        let _ = encode32(c.user, lo, hi, mut out)
+        encode8(c.kind, lo, hi, mut out)
+        encode8(c.country, lo, hi, mut out)
+        let (d0, d1) = encode32(c.dur, lo, hi, mut out)
+        let (p0, p1) = encode32(c.price, lo, hi, mut out)
+        let body = out.data.view_of()[from..]
+        out.index.push_u64_le((std.hash.crc32c(body).to_u64() << 32) | body.len())
+        out.index.put_u64_le(start + 8, u64_at(c.ts, lo))
+        out.index.put_u64_le(start + 16, u64_at(c.ts, hi - 1))
+        out.index.put_u64_le(start + 24, d0)
+        out.index.put_u64_le(start + 32, d1)
+        out.index.put_u64_le(start + 40, p0)
+        out.index.put_u64_le(start + 48, p1)
+        lo = hi
+    }
+    shift_offsets(mut out.index, data_at)
+    out
+}
+
+/// Moves every column offset in an index by `by` bytes.
+pub fn shift_offsets(mut index: std.bytes.Bytes, by: u64) {
+    for b in 0..index.len() / ENTRY { for c in 0..6u64 {
+        let at = b * ENTRY + 56 + c * 32
+        let old = std.bytes.load_u64_le(index, at)
+        index.put_u64_le(at, old + by)
+    } }
+}
+
+// ---- Decoding ----
+
+/// Unpacks one 512-value group of `w`-bit values at `d[at..]`, adding `base`.
+@inline(always) @overflow(wrap) pub fn unpack32(d: [u8], at: u64, w: u64, base: u32, mut out: [u32], o: u64) {
+    let vb = std.simd.u32x16.splat(base)
+    if w == 0 {
+        for r in 0..32u64 { std.simd.u32x16.store_slice(vb, mut out, o + r * 16) }
+        return
+    }
+    let m = std.simd.u32x16.splat(low_mask(w).to_u32())
+    for r in 0..32u64 {
+        let bit = r * w
+        let p = at + (bit >> 5) * 64
+        let s = bit & 31
+        let v = std.simd.u32x16.load(d, p) >> std.simd.u32x16.splat(s.to_u32())
+        if s + w > 32 { v = v | (std.simd.u32x16.load(d, p + 64) << std.simd.u32x16.splat((32 - s).to_u32())) }
+        std.simd.u32x16.store_slice((v & m) + vb, mut out, o + r * 16)
+    }
+}
+
+@inline(always) @overflow(wrap) pub fn unpack8(d: [u8], at: u64, w: u64, base: u8, mut out: [u8], o: u64) {
+    let vb = std.simd.u8x64.splat(base)
+    if w == 0 {
+        for r in 0..8u64 { std.simd.u8x64.store_slice(vb, mut out, o + r * 64) }
+        return
+    }
+    let m = std.simd.u8x64.splat(low_mask(w).to_u8())
+    for r in 0..8u64 {
+        let bit = r * w
+        let p = at + (bit >> 3) * 64
+        let s = bit & 7
+        let v = std.simd.u8x64.load(d, p) >> std.simd.u8x64.splat(s.to_u8())
+        if s + w > 8 { v = v | (std.simd.u8x64.load(d, p + 64) << std.simd.u8x64.splat((8 - s).to_u8())) }
+        std.simd.u8x64.store_slice((v & m) + vb, mut out, o + r * 64)
+    }
+}
+
+/// Decodes chunk `k` (4,096 rows) of a u32 column of block `b`. Rows past the block's end are junk.
+pub fn chunk32(t: Table, b: u64, c: u64, k: u64, mut out: [u32]) {
+    let w = meta(t, b, c, 3)
+    let at = meta(t, b, c, 0) + k * CHUNK_GROUPS * w * 64
+    let base = meta(t, b, c, 1).to_u32()
+    let data: [u8] = if b < t.split { t.data } else { t.tail }
+    for g in 0..groups_in(t, b, k) { unpack32(data, at + g * w * 64, w, base, mut out, g * GROUP) }
+}
+
+pub fn chunk8(t: Table, b: u64, c: u64, k: u64, mut out: [u8]) {
+    let w = meta(t, b, c, 3)
+    let at = meta(t, b, c, 0) + k * CHUNK_GROUPS * w * 64
+    let base = meta(t, b, c, 1).to_u8()
+    let data: [u8] = if b < t.split { t.data } else { t.tail }
+    for g in 0..groups_in(t, b, k) { unpack8(data, at + g * w * 64, w, base, mut out, g * GROUP) }
+}
+
+priv fn groups_in(t: Table, b: u64, k: u64) -> u64 {
+    std.num.min(CHUNK_GROUPS, (block_rows(t, b) - k * CHUNK + GROUP - 1) / GROUP)
+}
+
+/// Decodes every timestamp of block `b`.
+pub fn block_ts(t: Table, b: u64) -> Vec<u64> {
+    let n = block_rows(t, b)
+    let at = meta(t, b, TS, 0)
+    let w = meta(t, b, TS, 3)
+    let out = Vec.with_capacity<u64>(n)
+    if w == RAW {
+        let data: [u8] = if b < t.split { t.data } else { t.tail }
+        for i in 0..n { out.push(std.bytes.load_u64_le(data, at + i * 8)) }
+        return out
+    }
+    let step = meta(t, b, TS, 2)
+    let buf = Vec.filled<u32>(CHUNK, 0)
+    let v = meta(t, b, TS, 1)
+    let k: u64 = 0
+    while k * CHUNK < n {
+        chunk32(t, b, TS, k, mut buf)
+        for i in 0..std.num.min(CHUNK, n - k * CHUNK) {
+            // chunk32 adds the low half of the base to every value; take it off again.
+            let d = buf[i].wrapping_sub(meta(t, b, TS, 1).to_u32()).to_u64()
+            if k + i > 0 { v = v + step + d }
+            out.push(v)
+        }
+        k = k + 1
+    }
+    out
+}

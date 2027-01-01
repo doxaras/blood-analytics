@@ -1,0 +1,99 @@
+namespace engine
+
+/// Open-addressing u32 -> (count, sum) table. Slots are ordered by the hash's high bits, so
+/// growing keeps them in order.
+@derive(Copy) pub struct Slot { sum: u64, key: u32, count: u32 }
+
+/// `mul` picks the hash. Merge tables must not reuse the scan tables' hash: a partition's keys
+/// share its top bits, so they would all land in one corner of the merge table.
+pub struct UserMap { slots: Vec<Slot>, bits: u32, used: u64, mul: u32 }
+
+pub const SCAN_MUL: u32 = 0x9e3779b1
+pub const MERGE_MUL: u32 = 0x85ebca6b
+
+pub const EMPTY: Slot = Slot { sum: 0, key: 0, count: 0 }
+
+pub fn UserMap.new(bits: u32, mul: u32) -> UserMap { UserMap { slots: Vec.filled<Slot>(1u64 << bits, EMPTY), bits, used: 0, mul } }
+
+@inline(always) @overflow(wrap) pub fn hash32(k: u32, mul: u32) -> u32 { (k ^ (k >> 15)) * mul }
+
+/// Adds `count` and `sum` to `key`. `count` must not be zero: zero marks a free slot.
+@inline(always) pub fn UserMap.add(mut m: UserMap, key: u32, count: u32, sum: u64) {
+    let mask = m.slots.len() - 1
+    let i = (hash32(key, m.mul) >> (32 - m.bits)).to_u64()
+    while true {
+        let s = m.slots[i]
+        if s.count == 0 {
+            m.slots[i] = Slot { sum, key, count }
+            m.used = m.used + 1
+            if m.used * 2 > m.slots.len() { UserMap.grow(mut m) }
+            return
+        }
+        if s.key == key {
+            m.slots[i] = Slot { sum: s.sum + sum, key, count: s.count + count }
+            return
+        }
+        i = (i + 1) & mask
+    }
+}
+
+@inline(never) pub fn UserMap.grow(mut m: UserMap) {
+    let next = UserMap.new(m.bits + 1, m.mul)
+    for s in m.slots { if s.count != 0 { next.add(s.key, s.count, s.sum) } }
+    m = move next
+}
+
+pub const PART_BITS: u32 = 7
+pub const PARTS: u64 = 128
+
+/// Entries a worker buffers per partition before it takes that partition's lock.
+pub const BATCH: u64 = 2048
+
+/// One table per hash partition, shared by all workers. Each stays small enough for L2 cache.
+pub fn new_parts() -> Vec<std.sync.Mutex<UserMap>> {
+    let v = Vec.new_linear<std.sync.Mutex<UserMap>>()
+    for _ in 0..PARTS { v.push_linear(std.sync.Mutex.new(UserMap.new(12, MERGE_MUL))) }
+    v
+}
+
+pub fn drop_parts(move v: Vec<std.sync.Mutex<UserMap>>) {
+    Vec.drain_with(move v) { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
+}
+
+/// A worker's write buffers: `key << 32 | value`, `BATCH` entries per partition.
+pub struct Scatter { items: Vec<u64>, lens: Vec<u64> }
+
+pub fn Scatter.new() -> Scatter { Scatter { items: Vec.filled<u64>(PARTS * BATCH, 0), lens: Vec.filled<u64>(PARTS, 0) } }
+
+@inline(always) pub fn Scatter.add(mut s: Scatter, parts: Vec<std.sync.Mutex<UserMap>>, key: u32, value: u32) {
+    let p = (hash32(key, SCAN_MUL) >> (32 - PART_BITS)).to_u64()
+    let n = s.lens[p]
+    s.items[p * BATCH + n] = (key.to_u64() << 32) | value.to_u64()
+    s.lens[p] = n + 1
+    if n + 1 == BATCH { Scatter.flush(mut s, parts, p) }
+}
+
+@inline(never) pub fn Scatter.flush(mut s: Scatter, parts: Vec<std.sync.Mutex<UserMap>>, p: u64) {
+    let batch: [u64] = s.items.view_of()[p * BATCH..p * BATCH + s.lens[p]]
+    parts[p].with { mut m => add_batch(mut m, batch) }
+    s.lens[p] = 0
+}
+
+priv fn add_batch(mut m: UserMap, batch: [u64]) {
+    for x in batch { m.add((x >> 32).to_u32(), 1, x & 0xffffffff) }
+}
+
+pub fn Scatter.finish(mut s: Scatter, parts: Vec<std.sync.Mutex<UserMap>>) {
+    for p in 0..PARTS { if s.lens[p] > 0 { Scatter.flush(mut s, parts, p) } }
+}
+
+/// The longest probe any stored key needs: a clustering check for tests.
+pub fn UserMap.longest_probe(m: UserMap) -> u64 {
+    let worst: u64 = 0
+    let mask = m.slots.len() - 1
+    for i in 0..m.slots.len() { if m.slots[i].count != 0 {
+        let home = (hash32(m.slots[i].key, m.mul) >> (32 - m.bits)).to_u64()
+        worst = std.num.max(worst, (i + m.slots.len() - home) & mask)
+    } }
+    worst
+}

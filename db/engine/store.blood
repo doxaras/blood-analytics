@@ -1,0 +1,101 @@
+namespace engine
+
+/// Rows per block: the unit of work-stealing and of min/max skipping.
+pub const BLOCK: u64 = 65536
+
+@inline(always) pub fn u32_at(d: [u8], i: u64) -> u32 { std.bytes.load_u32_le(d, i * 4) }
+@inline(always) pub fn u64_at(d: [u8], i: u64) -> u64 { std.bytes.load_u64_le(d, i * 8) }
+
+/// Raw rows, column by column: little-endian arrays of width 8, 4, 1, 1, 4 and 4 bytes.
+pub struct Chunk {
+    ts: std.bytes.Bytes,
+    user: std.bytes.Bytes,
+    kind: std.bytes.Bytes,
+    country: std.bytes.Bytes,
+    dur: std.bytes.Bytes,
+    price: std.bytes.Bytes,
+}
+
+@overflow(wrap) pub fn mix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+pub const BASE_MS: u64 = 1764547200000
+pub const SPAN_MS: u64 = 2592000000
+pub const USERS: u64 = 1000000
+
+/// Deterministic rows `from..to` of a `total`-row table covering 30 days. Users, countries and
+/// durations are skewed, so a few values are hot, as in real event data.
+pub fn gen_chunk(from: u64, to: u64, total: u64) -> Chunk {
+    let n = to - from
+    let c = Chunk {
+        ts: std.bytes.Bytes.with_capacity(n * 8), user: std.bytes.Bytes.with_capacity(n * 4),
+        kind: std.bytes.Bytes.with_capacity(n), country: std.bytes.Bytes.with_capacity(n),
+        dur: std.bytes.Bytes.with_capacity(n * 4), price: std.bytes.Bytes.with_capacity(n * 4),
+    }
+    for i in from..to {
+        let r = mix64(i)
+        let s = mix64(r)
+        let ts = BASE_MS + i * SPAN_MS / total
+        let a = r & 0xffffffff
+        let cube = ((a * a) >> 32) * a >> 32
+        let user = cube * USERS >> 32
+        let b = r >> 32
+        let kind = ((b & 0xffff) * (b >> 16) >> 16) * 8 >> 16
+        let e = s & 0xffff
+        let country = (e * e >> 16) * 64 >> 16
+        let f = (s >> 16) & 0xffff
+        let dur = (f * f >> 16) * 60000 >> 16
+        let price = ((s >> 32) * 100000) >> 32
+        c.ts.push_u64_le(ts)
+        c.user.push_u32_le(user.to_u32())
+        c.kind.push_byte(kind.to_u8())
+        c.country.push_byte(country.to_u8())
+        c.dur.push_u32_le(dur.to_u32())
+        c.price.push_u32_le(price.to_u32())
+    }
+    c
+}
+
+/// Copies rows `lo..hi`.
+pub fn slice_rows(c: Chunk, lo: u64, hi: u64) -> Chunk {
+    let out = empty_chunk()
+    out.ts.push_bytes(c.ts.view_of()[lo * 8..hi * 8]); out.user.push_bytes(c.user.view_of()[lo * 4..hi * 4])
+    out.kind.push_bytes(c.kind.view_of()[lo..hi]); out.country.push_bytes(c.country.view_of()[lo..hi])
+    out.dur.push_bytes(c.dur.view_of()[lo * 4..hi * 4]); out.price.push_bytes(c.price.view_of()[lo * 4..hi * 4])
+    out
+}
+
+/// Bytes per row in ClickHouse's RowBinary layout: ts, user, kind, country, dur, price.
+pub const ROW: u64 = 22
+/// Timestamps must be before 2100, so that per-hour results stay small.
+pub const MAX_TS: u64 = 4102444800000
+
+pub fn to_row_binary(c: Chunk) -> std.bytes.Bytes {
+    let ks: [u8] = c.kind.view_of()
+    let cs: [u8] = c.country.view_of()
+    let o = std.bytes.Bytes.with_capacity(ks.len() * ROW)
+    for i in 0..ks.len() {
+        o.push_u64_le(u64_at(c.ts, i)); o.push_u32_le(u32_at(c.user, i)); o.push_byte(ks[i]); o.push_byte(cs[i])
+        o.push_u32_le(u32_at(c.dur, i)); o.push_u32_le(u32_at(c.price, i))
+    }
+    o
+}
+
+/// The rows in `d`, or `None` if it isn't whole rows with valid timestamps.
+pub fn from_row_binary(d: [u8]) -> Option<Chunk> {
+    if d.len() % ROW != 0 { return .None }
+    let c = empty_chunk()
+    for i in 0..d.len() / ROW {
+        let p = i * ROW
+        let ts = std.bytes.load_u64_le(d, p)
+        if ts >= MAX_TS { return .None }
+        c.ts.push_u64_le(ts); c.user.push_u32_le(std.bytes.load_u32_le(d, p + 8))
+        c.kind.push_byte(d[p + 12]); c.country.push_byte(d[p + 13])
+        c.dur.push_u32_le(std.bytes.load_u32_le(d, p + 14)); c.price.push_u32_le(std.bytes.load_u32_le(d, p + 18))
+    }
+    .Some(c)
+}

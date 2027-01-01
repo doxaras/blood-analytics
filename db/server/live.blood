@@ -1,0 +1,237 @@
+namespace server
+
+// The database while it is being served. One committer task owns the `Db`. It takes every request
+// waiting at that moment, logs them as one record and answers them all, so concurrent clients share
+// a disk flush. A sealer task packs logged rows into blocks while the committer carries on in the
+// next log. Queries touch neither: they snapshot `Live`, which only holds durable rows.
+
+/// The packed part of a snapshot. Appending to data.pak never changes the mapped bytes. A mapping
+/// can't be shared between threads directly, so a query holds a lock on it. Queries use every core
+/// and gain nothing from overlapping. The committer only ever swaps the handle, without this lock.
+pub struct Sealed { map: std.ReadMap, index: Vec<u8> }
+
+pub struct Live {
+    sealed: std.sync.Shared<std.sync.Mutex<Sealed>>,
+    /// Rows not in `sealed` yet. While a seal runs, the first of two segments is the one being sealed.
+    segs: Vec<Segment>,
+    stats: Stats,
+}
+
+/// Rows in arrival order: `pack` holds the first ones as full blocks, `rest` the others raw. Queries
+/// do the packing and leave it here for the next one. `number` is that of the log.
+pub struct Segment { number: u64, pack: engine.Packed, rest: engine.Chunk }
+
+priv fn Segment.of(number: u64, rest: engine.Chunk) -> Segment { Segment { number, pack: no_blocks(), rest: rest.clone() } }
+
+priv fn no_blocks() -> engine.Packed { engine.Packed { data: std.bytes.Bytes.new(), index: std.bytes.Bytes.new() } }
+
+/// Adds the blocks of `p` after those of `to`.
+priv fn add_blocks(mut to: engine.Packed, p: engine.Packed) {
+    let index = p.index.clone()
+    engine.shift_offsets(mut index, to.data.len())
+    to.index.push_bytes(index)
+    to.data.push_bytes(p.data)
+}
+
+/// Packs rows on all cores. Each block is sorted by time; blocks only overlap if the rows do.
+priv fn pack(rows: engine.Chunk) -> engine.Packed needs { std.tasks.Tasks } {
+    let n = rows.kind.len()
+    let starts = Vec.new<u64>()
+    let at: u64 = 0
+    while at < n { starts.push(at); at = at + engine.BLOCK }
+    let out = no_blocks()
+    for p in std.tasks.par_map(starts, { s => engine.encode(engine.sort_rows(engine.slice_rows(rows, s, std.num.min(s + engine.BLOCK, n))), 0) }) {
+        add_blocks(mut out, p)
+    }
+    out
+}
+
+@derive(Copy) pub struct Stats { rows: u64, batches: u64, flushes: u64, duplicates: u64 }
+
+pub enum Reply { Stored, Duplicate, Failed }
+
+pub struct Job { rows: engine.Chunk, id: Option<engine.BatchId>, reply: std.sync.Sink<Reply> }
+
+/// `index_len` says whether anything is sealed: blocks whose columns are all constant take no data.
+priv fn load_sealed(dir: str, data_len: u64, index_len: u64) -> Sealed needs { std.sys.Fs } fails { std.sys.IoError } {
+    if index_len == 0 { return Sealed { map: std.ReadMap.empty(), index: Vec.new<u8>() } }
+    let index = std.sys.Fs.read("${dir}/index.pak")?
+    if data_len == 0 { return Sealed { map: std.ReadMap.empty(), index } }
+    let fd = std.sys.Fs.open("${dir}/data.pak", std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    Sealed { map: std.sys.Fs.mmap_ro_fd(fd)?, index }
+}
+
+priv fn close_sealed(move s: std.sync.Shared<std.sync.Mutex<Sealed>>) {
+    std.sync.Shared.release_mutex_with(move s, |move x: Sealed| {
+        let Sealed { map, index: _ } = move x
+        let _ = try std.ReadMap.close(move map)
+    })
+}
+
+pub fn Live.of(db: engine.Db) -> Live needs { std.sys.Fs } fails { std.sys.IoError } {
+    Live {
+        sealed: std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs.data_len, db.packs.index_len)?), segs: [Segment.of(db.epoch, db.mem)],
+        stats: Stats { rows: db.rows(), batches: 0, flushes: 0, duplicates: 0 },
+    }
+}
+
+pub fn Live.close(move l: Live) {
+    let Live { sealed, segs: _, stats: _ } = move l
+    close_sealed(move sealed)
+}
+
+/// Stop collecting requests for one flush at this many rows.
+const GROUP_ROWS: u64 = 2000000
+/// Start a seal at this many logged rows, and wait for the running one at `MAX_LOGGED`.
+const SEAL_ROWS: u64 = 1000000
+const MAX_LOGGED: u64 = 8000000
+
+/// Runs seals from `todo` until it is closed, reporting each one's files, or `None` if it failed.
+pub fn seal_loop(dir: str, todo: std.sync.Channel<engine.Seal>, done: std.sync.Channel<Option<engine.Packs>>, live: std.sync.Shared<std.sync.Mutex<Live>>, on_failure: || -> ())
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    loop {
+        let s = todo.recv() catch { std.sync.ChannelClosed {} => break }
+        let r: Option<engine.Packs> = try { .Some(seal(dir, s, live)?) } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("server: ${kind} while writing the database"); .None }
+        }
+        if r is .None { on_failure() }
+        let _ = done.send(r)
+    }
+}
+
+priv fn seal(dir: str, s: engine.Seal, live: std.sync.Shared<std.sync.Mutex<Live>>) -> engine.Packs
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let p = pack(engine.sort_rows(s.rows))
+    engine.shift_offsets(mut p.index, s.at.data_len)
+    let files = engine.write_packs(dir, s, p)?
+    engine.publish(dir, s, files)?
+    let new = std.sync.Shared.new_mutex(load_sealed(dir, files.data_len, files.index_len)?)
+    // Swap in the new blocks and drop the segment they replace in one step, so that no query sees
+    // the rows twice or not at all.
+    let old = std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Mutex<Sealed>> {
+        let _ = try l.segs.remove(0)
+        std.mem.replace(mut l.sealed, move new)
+    })
+    close_sealed(move old)
+    files
+}
+
+/// Serves `jobs` until it is closed. After a failed write nothing more is accepted, because what
+/// reached the disk is unknown until the database is reopened: `on_failure` should stop the server.
+pub fn commit_loop(move db: engine.Db, jobs: std.sync.Channel<Job>, todo: std.sync.Channel<engine.Seal>, done: std.sync.Channel<Option<engine.Packs>>, live: std.sync.Shared<std.sync.Mutex<Live>>, on_failure: || -> ())
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    defer todo.close()
+    let failed = false
+    loop {
+        let first = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        let fresh = Vec.new_linear<std.sync.Sink<Reply>>()
+        let repeats = Vec.new_linear<std.sync.Sink<Reply>>()
+        let ids = Vec.new<engine.BatchId>()
+        let here = Set.new<engine.BatchId>()
+        let rows = engine.empty_chunk()
+        let next: Option<Job> = .Some(move first)
+        loop {
+            match move next {
+                .None => break,
+                .Some(job) => {
+                    let Job { rows: r, id, reply } = move job
+                    let repeat = if id is .Some(x) { db.seen(x) || !here.insert(x) } else { false }
+                    if repeat { repeats.push_linear(move reply) } else {
+                        if id is .Some(x) { ids.push(x) }
+                        engine.add_rows(mut rows, r)
+                        fresh.push_linear(move reply)
+                    }
+                }
+            }
+            next = if rows.kind.len() >= GROUP_ROWS { .None } else { match jobs.try_recv() { .Ok(j) => .Some(move j), .Err(_) => .None } }
+        }
+        if db.sealing > 0 {
+            let r: Option<Option<engine.Packs>> = if db.mem.kind.len() >= MAX_LOGGED { try done.recv() } else { match done.try_recv() { .Ok(x) => .Some(x), .Err(_) => .None } }
+            match r { .Some(.Some(files)) => db.finish_seal(files), .Some(.None) => { failed = true }, .None => () }
+        }
+        if !failed {
+            try { store(mut db, rows, ids, live, fresh.len_linear(), repeats.len_linear())? } catch {
+                std.sys.IoError { kind, .. } => { failed = true; std.sys.Stdio.eprintln("server: ${kind} while writing the database") },
+                engine.DbError { what } => { failed = true; std.sys.Stdio.eprintln("server: ${what}") },
+            }
+            if failed { on_failure() }
+        }
+        // The rows are durable, so answer before anything else.
+        answer_all(move fresh, if failed { Reply.Failed } else { Reply.Stored })
+        answer_all(move repeats, if failed { Reply.Failed } else { Reply.Duplicate })
+        if !failed && db.sealing == 0 && db.mem.kind.len() >= SEAL_ROWS {
+            std.sync.Shared.with_mutex(live, |mut l: Live| { l.segs.push(Segment.of(db.epoch + 1, engine.empty_chunk())) })
+            try { let _ = todo.send(db.start_seal()?) } catch { engine.DbError { .. } => { failed = true } }
+        }
+    }
+}
+
+priv fn answer_all(move to: Vec<std.sync.Sink<Reply>>, r: Reply) {
+    Vec.drain_with<std.sync.Sink<Reply>>(move to) { move s =>
+        let _ = s.try_send(r.clone())
+        std.sync.Sink.release(move s)
+    }
+}
+
+/// Makes the rows durable, then visible to queries.
+priv fn store(mut db: engine.Db, rows: engine.Chunk, ids: Vec<engine.BatchId>, live: std.sync.Shared<std.sync.Mutex<Live>>, batches: u64, repeats: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError }
+{
+    let flushes: u64 = if batches > 0 { 1 } else { 0 }
+    db.append_ids(rows, ids)?
+    std.sync.Shared.with_mutex(live, |mut l: Live| {
+        l.stats = Stats {
+            rows: db.rows(), batches: l.stats.batches + batches, flushes: l.stats.flushes + flushes,
+            duplicates: l.stats.duplicates + repeats,
+        }
+        let last = l.segs.len() - 1
+        engine.add_rows(mut l.segs[last].rest, rows)
+    })
+}
+
+/// A query that can't be answered, with the reason.
+@derive(Show) pub struct QueryError { what: str }
+
+/// As `q`: `text` is an analytics command.
+pub const ANALYZE: u64 = 255
+
+/// Answers over every row durable at this moment: hand-written query `q`, or `text` as SQL if `q` is
+/// 0, or as an analytics command if it is `ANALYZE`.
+pub fn query(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> str needs { std.tasks.Tasks } fails { QueryError } {
+    let (sealed, segs) = std.sync.Shared.with_mutex(live, |mut l: Live| -> (std.sync.Shared<std.sync.Mutex<Sealed>>, Vec<Segment>) { (l.sealed.share(), l.segs.clone()) })
+    defer close_sealed(move sealed)
+    let tail = no_blocks()
+    for g in segs {
+        let had = g.pack.index.len()
+        let n = g.rest.kind.len()
+        let full = n - n % engine.BLOCK
+        add_blocks(mut tail, g.pack)
+        if full > 0 {
+            let p = pack(engine.slice_rows(g.rest, 0, full))
+            add_blocks(mut tail, p)
+            // Keep the packed blocks, unless the segment is gone or another query was faster.
+            std.sync.Shared.with_mutex(live, |mut l: Live| { for i in 0..l.segs.len() {
+                if l.segs[i].number == g.number && l.segs[i].pack.index.len() == had {
+                    add_blocks(mut l.segs[i].pack, p)
+                    l.segs[i].rest = engine.slice_rows(l.segs[i].rest, full, l.segs[i].rest.kind.len())
+                }
+            } })
+        }
+        if full < n { add_blocks(mut tail, pack(engine.slice_rows(g.rest, full, n))) }
+    }
+    let (ok, out) = std.sync.Shared.with_mutex(sealed, |mut s: Sealed| -> (bool, str) {
+        let index = std.bytes.Bytes.with_capacity(s.index.len() + tail.index.len())
+        index.push_bytes(s.index)
+        index.push_bytes(tail.index)
+        let t = engine.table_with_tail(s.map.view_of(), index, s.index.len() / engine.ENTRY, tail.data)
+        if q == ANALYZE { return try { (true, engine.run_analytics(t, text)?) } catch { engine.AnalyticsError { what } => (false, what) } }
+        if q > 0 { return (true, engine.answer(t, q)) }
+        try { (true, engine.run_sql(t, text)?) } catch { engine.SqlError { what } => (false, what) }
+    })
+    if !ok { fail QueryError { what: out } }
+    out
+}

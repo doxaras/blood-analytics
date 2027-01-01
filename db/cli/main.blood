@@ -1,0 +1,194 @@
+namespace cli
+
+priv fn append(dir: str, name: str, bytes: [u8], first: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    let mode = if first { std.os.O_TRUNC } else { std.os.O_APPEND }
+    let fd = std.os.open("${dir}/${name}", std.os.O_WRONLY | std.os.O_CREAT | mode, 0o644)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, bytes)?
+}
+
+/// Rows per generation task: a whole number of blocks, so zone entries line up.
+const GEN: u64 = 1048576
+
+/// Generates and packs `rows` rows into `dir/data.pak` and `dir/index.pak`.
+priv fn gen(dir: str, rows: u64) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let index_len: u64 = 0
+    let crc: u32 = 0
+    let at: u64 = 0
+    let written: u64 = 0
+    while at < rows {
+        let starts = Vec.new<u64>()
+        for i in 0..10u64 { if at + i * GEN < rows { starts.push(at + i * GEN) } }
+        let packs = std.tasks.par_map(starts, { s => engine.encode(engine.gen_chunk(s, std.num.min(s + GEN, rows), rows), 0) })
+        for i in 0..packs.len() {
+            let first = at == 0 && i == 0
+            let index = packs[i].index.clone()
+            engine.shift_offsets(mut index, written)
+            append(dir, "data.pak", packs[i].data, first)?
+            append(dir, "index.pak", index, first)?
+            written = written + packs[i].data.len()
+            index_len = index_len + index.len()
+            crc = std.hash.crc32c_from(crc, index)
+        }
+        at = at + 10 * GEN
+    }
+    for name in ["data.pak", "index.pak"] {
+        let fd = std.sys.Fs.open("${dir}/${name}", std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    engine.adopt(dir, written, index_len, crc)?
+}
+
+/// Row count the generator spreads over 30 days, for `ingest` and `verify`.
+const TOTAL: u64 = 100000000
+
+/// Appends generated rows in batches until the database holds `target`, printing `ack ROWS` after
+/// each durable batch. Finishes with the rate, leaving out the time spent generating.
+priv fn ingest(dir: str, batch: u64, target: u64, seal: u64) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+    let lock = engine.lock_dir(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = engine.Db.open(dir, seal)?
+    let from = engine.Db.rows(db)
+    let ns: u64 = 0
+    while engine.Db.rows(db) < target {
+        let at = engine.Db.rows(db)
+        let c = engine.gen_chunk(at, at + batch, TOTAL)
+        let t0 = std.perf.now_ns()
+        db.append(c)?
+        ns = ns + std.perf.now_ns() - t0
+        std.os.write_raw_all(1, "ack ${engine.Db.rows(db)}\n")?
+    }
+    std.os.write_raw_all(1, "rate ${(engine.Db.rows(db) - from) * 1000000000 / std.num.max(ns, 1)}\n")?
+}
+
+/// Recovers the database and compares every row with the generator.
+priv fn verify(dir: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+    let lock = engine.lock_dir(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = engine.Db.open(dir, 1000000)?
+    if !engine.same_rows(engine.Db.read_all(db)?, engine.gen_chunk(0, engine.Db.rows(db), TOTAL)) { fail engine.DbError { what: "rows differ from the generator" } }
+    std.os.write_raw_all(1, "ok ${engine.Db.rows(db)}\n")?
+}
+
+/// The same rows as ClickHouse RowBinary (ts, user, kind, country, dur, price) on stdout. They come
+/// straight from the generator, not from packed files, so a packing bug shows up as a wrong answer.
+priv fn rowbinary(rows: u64) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < rows {
+        let starts = Vec.new<u64>()
+        for i in 0..10u64 { if at + i * GEN < rows { starts.push(at + i * GEN) } }
+        let parts = std.tasks.par_map(starts, { s =>
+            engine.to_row_binary(engine.gen_chunk(s, std.num.min(s + GEN, rows), rows))
+        })
+        for p in parts { std.os.write_raw_all(1, p)? }
+        at = at + 10 * GEN
+    }
+}
+
+/// Runs each line of `file` as SQL, `runs` times. Prints `@ ` with the times in ns, then the result
+/// or `! ` and the error.
+priv fn sql(t: engine.Table, file: str, runs: u64) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let text = std.bytes.to_str(std.sys.Fs.read(file)?) ?? ""
+    for q in text.split("\n") { if q.len() > 0 {
+        let line = "@"
+        let out = ""
+        for _ in 0..runs {
+            let t0 = std.perf.now_ns()
+            out = try { engine.run_sql(t, q)? } catch { engine.SqlError { what } => "! ${what}\n" }
+            line.push(" ${std.perf.now_ns() - t0}")
+        }
+        line.push("\n")
+        line.push(out)
+        std.os.write_raw_all(1, line)?
+    } }
+}
+
+/// Packs RowBinary rows from `file` into a new database in `dir`.
+priv fn pack(dir: str, file: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+    let rows = engine.from_row_binary(std.sys.Fs.read(file)?) ?? fail engine.DbError { what: "bad rows" }
+    let lock = engine.lock_dir(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = engine.Db.open(dir, std.u64.MAX)?
+    db.append(rows)?
+    db.seal()?
+}
+
+/// A new database of made-up user journeys, for trying the analytics.
+priv fn story(dir: str, users: u64, days: u64) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+    if users < 1 || users > 2000000 || days < 1 || days > 365 { fail engine.DbError { what: "story takes 1 to 2000000 users and 1 to 365 days" } }
+    let lock = engine.lock_dir(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = engine.Db.open(dir, std.u64.MAX)?
+    if engine.Db.rows(db) > 0 { fail engine.DbError { what: "${dir} already has rows" } }
+    let rows = engine.gen_journeys(users, days, 7)
+    let n = rows.kind.len()
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(at + engine.MAX_APPEND, n)
+        db.append(engine.slice_rows(rows, at, end))?
+        at = end
+    }
+    db.seal()?
+    std.os.write_raw_all(1, "${n} events from ${users} users over ${days} days\n")?
+}
+
+/// Runs one analytics command over a database that no server has open. Rows still only in the log
+/// are packed first, so that the answer covers everything a server confirmed.
+priv fn analytics(dir: str, command: str) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError, engine.DbError, engine.AnalyticsError }
+{
+    if !std.sys.Fs.exists("${dir}/MANIFEST")? { fail engine.DbError { what: "${dir} is not a database" } }
+    let lock = engine.lock_dir(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = engine.Db.open(dir, std.u64.MAX)?
+    db.seal()?
+    let index = std.sys.Fs.read("${dir}/index.pak") catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    let data = if db.packs.data_len > 0 { std.os.mmap_ro("${dir}/data.pak")? } else { std.ReadMap.empty() }
+    defer { let _ = try std.ReadMap.close(move data) }
+    std.os.write_raw_all(1, engine.run_analytics(engine.table_of(data.view_of(), index.view_of()), command)?)?
+}
+
+priv fn bench(t: engine.Table, runs: u64, dir: str) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    for q in 1..=8u64 {
+        let line = "q${q}"
+        let out = ""
+        for _ in 0..runs {
+            let t0 = std.perf.now_ns()
+            out = engine.answer(t, q)
+            line.push("\t${std.perf.now_ns() - t0}")
+        }
+        line.push("\n")
+        std.os.write_raw_all(1, line)?
+        append(dir, "blood_q${q}.tsv", out, true)?
+    }
+}
+
+priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.Overflow, std.sys.IoError, engine.DbError, engine.AnalyticsError } {
+    if a.len() == 4 && a[0] == "story" { story(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?)?; return }
+    if a.len() == 2 && a[0] == "verify" { verify(a[1])?; return }
+    if a.len() == 5 && a[0] == "ingest" { ingest(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?)?; return }
+    if a.len() == 3 && a[0] == "gen" { gen(a[1], std.num.parse_u64(a[2])?)?; return }
+    if a.len() == 2 && a[0] == "rowbinary" { rowbinary(std.num.parse_u64(a[1])?)?; return }
+    if a.len() == 3 && a[0] == "pack" { pack(a[1], a[2])?; return }
+    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE | story DIR USERS DAYS | analytics DIR COMMAND\n")?; return }
+    if a[0] == "analytics" { analytics(a[1], a[2])?; return }
+    let data = std.os.mmap_ro("${a[1]}/data.pak")?
+    defer { let _ = try std.ReadMap.close(move data) }
+    let index = std.os.mmap_ro("${a[1]}/index.pak")?
+    defer { let _ = try std.ReadMap.close(move index) }
+    if a[0] == "sql" { sql(engine.table_of(data.view_of(), index.view_of()), a[3], std.num.parse_u64(a[2])?)?; return }
+    bench(engine.table_of(data.view_of(), index.view_of()), std.num.parse_u64(a[2])?, a[3])?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        try { run(std.os.args())?; 0u8 } catch {
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("engine: OS error ${code}"); 1u8 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("engine: I/O error on ${path}"); 1u8 },
+            engine.DbError { what } => { std.sys.Stdio.eprintln("engine: ${what}"); 3u8 },
+            std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("engine: bad number"); 2u8 },
+            engine.AnalyticsError { what } => { std.sys.Stdio.eprintln("engine: ${what}"); 2u8 },
+        }
+    }
+}

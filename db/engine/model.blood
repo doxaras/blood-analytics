@@ -1,0 +1,148 @@
+namespace engine
+
+// The vocabulary of the analytics layer: what the event kinds are called, how time is cut into
+// periods, and the user segments that any analysis can be filtered by. Everything is UTC.
+
+/// A command that can't be run, with the reason.
+@derive(Show) pub struct AnalyticsError { what: str }
+
+pub const SECOND_MS: u64 = 1000
+pub const HOUR_MS: u64 = 3600000
+pub const DAY_MS: u64 = 86400000
+
+pub const VIEW: u64 = 0
+pub const SEARCH: u64 = 1
+pub const CLICK: u64 = 2
+pub const CART: u64 = 3
+pub const SIGNUP: u64 = 4
+pub const CHECKOUT: u64 = 5
+pub const PURCHASE: u64 = 6
+pub const REFUND: u64 = 7
+
+const NAMES: [str; 8] = ["view", "search", "click", "cart", "signup", "checkout", "purchase", "refund"]
+
+/// The name of a kind, or its number if it has none.
+pub fn kind_name(k: u64) -> str { if k < 8 { NAMES[k].clone() } else { "${k}" } }
+
+/// A kind given by name or number.
+pub fn kind_of(s: str) -> u64 fails { AnalyticsError } {
+    for k in 0..8u64 { if NAMES[k] == s { return k } }
+    let n: Option<u64> = try std.num.parse_u64(s)
+    if n is .Some(k) { if k < 256 { return k } }
+    fail AnalyticsError { what: "unknown event ${s}; use view, search, click, cart, signup, checkout, purchase, refund or 0-255" }
+}
+
+// ---- Calendar ----
+
+/// Days since 1970-01-01 of a date from 1970 on (Howard Hinnant's algorithm).
+pub fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
+    let y2 = if m <= 2 { y - 1 } else { y }
+    let era = y2 / 400
+    let yoe = y2 - era * 400
+    let mp = (m + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1u64 } else { 0u64 }), m, d)
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+pub fn date_text(days: u64) -> str {
+    let (y, m, d) = civil_from_days(days)
+    "${y}-${two(m)}-${two(d)}"
+}
+
+/// How a timestamp is turned into a bucket.
+@derive(Copy, std.Eq) pub enum Period { Hour, Day, Week, Month }
+
+/// A number that goes up by one from each period to the next. Weeks start on Monday.
+pub fn period_index(ts: u64, p: Period) -> u64 {
+    match p {
+        Period.Hour => ts / HOUR_MS,
+        Period.Day => ts / DAY_MS,
+        // 1970-01-01 was a Thursday.
+        Period.Week => (ts / DAY_MS + 3) / 7,
+        Period.Month => { let (y, m, _) = civil_from_days(ts / DAY_MS); y * 12 + m - 1 },
+    }
+}
+
+pub fn period_label(i: u64, p: Period) -> str {
+    match p {
+        Period.Hour => "${date_text(i / 24)} ${two(i % 24)}:00",
+        Period.Day => date_text(i),
+        Period.Week => date_text(if i == 0 { 0u64 } else { i * 7 - 3 }),
+        Period.Month => "${i / 12}-${two(i % 12 + 1)}",
+    }
+}
+
+// ---- Numbers ----
+
+/// `num / den` to two decimals, rounded, or `-` if there is nothing to divide by.
+pub fn ratio_text(num: u64, den: u64) -> str {
+    if den == 0 { return "-" }
+    let whole = num / den
+    let part = ((num % den) * 100 + den / 2) / den
+    if part == 100 { whole = whole + 1; part = 0 }
+    "${whole}.${two(part)}"
+}
+
+pub fn percent_text(num: u64, den: u64) -> str { ratio_text(num * 100, den) }
+
+// ---- Segments ----
+
+/// A segment in postfix order. `days` is how far back to look, or 0 for all of history.
+@derive(Copy) pub enum Term {
+    Did { kind: u64, least: u64, days: u64 },
+    Spent { least: u64, days: u64 },
+    Not,
+    And,
+    Or,
+}
+
+/// Whether one user's events, all of them and in time order, match. `now` ends every lookback. An
+/// empty segment matches everyone.
+pub fn matches(ops: [Term], run: [(u64, u64, u64)], now: u64) -> bool {
+    if ops.len() == 0 { return true }
+    let stack = Vec.new<bool>()
+    for i in 0..ops.len() {
+        match ops[i] {
+            Term.Did { kind, least, days } => {
+                let since = since_of(now, days)
+                let n: u64 = 0
+                for e in run { if ev_kind(e) == kind && ev_ts(e) >= since { n = n + 1 } }
+                stack.push(n >= least)
+            }
+            Term.Spent { least, days } => {
+                let since = since_of(now, days)
+                let sum: u64 = 0
+                for e in run { if ev_kind(e) == PURCHASE && ev_ts(e) >= since { sum = sum + ev_price(e) } }
+                stack.push(sum >= least)
+            }
+            Term.Not => { let a = pop(mut stack); stack.push(!a) }
+            Term.And => { let a = pop(mut stack); let b = pop(mut stack); stack.push(a && b) }
+            Term.Or => { let a = pop(mut stack); let b = pop(mut stack); stack.push(a || b) }
+        }
+    }
+    pop(mut stack)
+}
+
+priv fn since_of(now: u64, days: u64) -> u64 { if days == 0 || days * DAY_MS > now { 0u64 } else { now - days * DAY_MS } }
+
+/// The parser only builds well-formed postfix, so the stack is never empty here.
+priv fn pop(mut s: Vec<bool>) -> bool {
+    let top = s[s.len() - 1]
+    s.truncate(s.len() - 1)
+    top
+}

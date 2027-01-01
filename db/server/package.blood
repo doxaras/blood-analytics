@@ -1,0 +1,10 @@
+/// The database behind HTTP, and a load generator for it.
+Package {
+    name: "server"
+    version: "0.1.0"
+    entry: "server.main"
+    deps: [
+        Dep { name: "engine" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

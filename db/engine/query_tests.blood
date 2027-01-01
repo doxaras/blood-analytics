@@ -1,0 +1,151 @@
+namespace engine
+
+// Every query against a naive row-at-a-time answer. 150,001 rows: two full blocks and a partial one.
+priv fn hour(c: Chunk, i: u64) -> u64 { u64_at(c.ts, i) / 3600000 }
+
+test "scans and filters match a naive loop" {
+    let c = gen_chunk(0, 150001, 150001)
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    let ks: [u8] = c.kind.view_of()
+    let cs: [u8] = c.country.view_of()
+    assert t.rows == 150001
+    let n1: u64 = 0
+    let a2 = Agg { count: 0, sum: 0 }
+    let a4 = a2
+    let from = BASE_MS + 5 * 86400000 + 12345
+    let to = from + 14 * 86400000
+    for i in 0..t.rows {
+        let p = u32_at(c.price, i).to_u64()
+        if u32_at(c.dur, i) > 30000 { n1 = n1 + 1 }
+        if ks[i] == 3 {
+            a2 = Agg { count: a2.count + 1, sum: a2.sum + p }
+            let x = u64_at(c.ts, i)
+            if x >= from && x < to { a4 = Agg { count: a4.count + 1, sum: a4.sum + p } }
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        assert n1 > 0 && a4.count > 0 && a4.count < a2.count
+        assert q1(t, 30000) == n1
+        assert q2(t, 3).sum == a2.sum && q2(t, 3).count == a2.count
+        let r = q4(t, from, to, 3)
+        assert r.count == a4.count && r.sum == a4.sum
+        assert q4(t, 0, 5, 3).count == 0
+    }
+}
+
+test "groups match a naive loop" {
+    let c = gen_chunk(0, 150001, 150001)
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    let ks: [u8] = c.kind.view_of()
+    let cs: [u8] = c.country.view_of()
+    assert t.rows == 150001
+    let g = Vec.filled<Group>(256, Group { count: 0, sum: 0, max: 0 })
+    let h = Vec.filled<Group>(720, Group { count: 0, sum: 0, max: 0 })
+    let durs = Vec.new<Vec<u32>>()
+    for _ in 0..8u64 { durs.push(Vec.new<u32>()) }
+    for i in 0..t.rows {
+        let p = u32_at(c.price, i).to_u64()
+        let d = u32_at(c.dur, i)
+        let k = cs[i].to_u64()
+        g[k] = Group { count: g[k].count + 1, sum: g[k].sum + p, max: std.num.max(g[k].max, d.to_u64()) }
+        let j = hour(c, i) - hour(c, 0)
+        h[j] = Group { count: h[j].count + 1, sum: h[j].sum + p, max: 0 }
+        durs[ks[i].to_u64()].push(d)
+    }
+    provide { std.tasks.PoolTasks } {
+        let r = q3(t)
+        for i in 0..256u64 { assert r[i].count == g[i].count && r[i].sum == g[i].sum && r[i].max == g[i].max }
+        let (h0, s) = q8(t)
+        assert h0 == hour(c, 0)
+        assert s.len() == 720
+        for i in 0..720u64 { assert s[i].count == h[i].count && s[i].sum == h[i].sum }
+        let p99 = q7(t)
+        assert p99.len() == 8
+        for k in 0..8u64 {
+            durs[k].sort()
+            assert p99[k] == (k, durs[k][durs[k].len() * 99 / 100].to_u64())
+        }
+    }
+}
+
+test "user hash tables match std.Map, through growth and merging" {
+    let c = gen_chunk(0, 150001, 150001)
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    let ks: [u8] = c.kind.view_of()
+    let cs: [u8] = c.country.view_of()
+    assert t.rows == 150001
+    let m = Map.new<u32, u64>()
+    let k3 = Map.new<u32, u64>()
+    for i in 0..t.rows {
+        let u = u32_at(c.user, i)
+        m.insert(u, (m.lookup(u) ?? 0) + 1)
+        if ks[i] == 3 { k3.insert(u, 1) }
+    }
+    provide { std.tasks.PoolTasks } {
+        assert m.len() > 65536
+        assert q6(t, 3) == k3.len()
+        let top = q5(t)
+        assert top.len() == 10
+        let least = top[9].count.to_u64()
+        for s in top { assert (m.lookup(s.key) ?? 0) == s.count.to_u64() }
+        let above: u64 = 0
+        for u in m.keys_view() { if (m.lookup(u) ?? 0) > least { above = above + 1 } }
+        assert above < 10
+    }
+}
+
+test "partition tables stay well spread" {
+    let parts = new_parts()
+    let s = Scatter.new()
+    for k in 0..400000u64 { s.add(parts, k.to_u32(), 1) }
+    s.finish(parts)
+    let n: u64 = 0
+    let worst: u64 = 0
+    for p in 0..PARTS {
+        let (used, probe) = parts[p].with { mut m => (m.used, m.longest_probe()) }
+        n = n + used
+        worst = std.num.max(worst, probe)
+    }
+    drop_parts(move parts)
+    assert n == 400000
+    assert worst < 64
+}
+
+test "rows in a tail give the same answers as the same rows in one table" {
+    let c = gen_chunk(0, 150001, 150001)
+    let whole = encode(c, 0)
+    let a = encode(gen_chunk(0, 70000, 150001), 0)
+    let b = encode(gen_chunk(70000, 150001, 150001), 0)
+    let index = a.index.clone()
+    index.push_bytes(b.index)
+    let t = table_of(whole.data, whole.index)
+    let u = table_with_tail(a.data, index, a.index.len() / ENTRY, b.data)
+    assert u.rows == 150001 && blocks(u) == 4
+    for i in 0..blocks(u) { assert block_ok(u, i) }
+    provide { std.tasks.PoolTasks } { for q in 1..=8u64 { assert answer(t, q) == answer(u, q) } }
+}
+
+test "p99 is exact for durations over 16 bits, and kinds may have gaps" {
+    let c = empty_chunk()
+    let durs = Map.new<u64, Vec<u64>>()
+    for i in 0..90000u64 {
+        let k: u64 = if i % 3 == 0 { 255 } else { i % 2 * 9 }
+        let d = mix64(i) >> (32 + i % 20)
+        c.ts.push_u64_le(BASE_MS + i); c.user.push_u32_le(1); c.kind.push_byte(k.to_u8())
+        c.country.push_byte(0); c.dur.push_u32_le(d.to_u32()); c.price.push_u32_le(1)
+        let v = durs.lookup(k) ?? Vec.new<u64>()
+        v.push(d)
+        durs.insert(k, v)
+    }
+    let pk = encode(c, 0)
+    let r = provide { std.tasks.PoolTasks } { q7(table_of(pk.data, pk.index)) }
+    assert r.len() == 3 && r[0].0 == 0 && r[1].0 == 9 && r[2].0 == 255
+    for (k, p) in r {
+        let v = durs.lookup(k) ?? Vec.new<u64>()
+        v.sort()
+        assert p > 65536 && p == v[v.len() * 99 / 100]
+    }
+}

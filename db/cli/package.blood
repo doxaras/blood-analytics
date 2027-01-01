@@ -1,0 +1,8 @@
+/// Generating, packing, benchmarking and checking database files directly.
+Package {
+    name: "cli"
+    version: "0.1.0"
+    ffi: Ffi {}
+    entry: "cli.main"
+    deps: [Dep { name: "engine" }]
+}

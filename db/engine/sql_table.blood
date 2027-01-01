@@ -1,0 +1,295 @@
+namespace engine
+
+// Aggregation tables. Rows arrive as a group number and one value per state. A small range of
+// group numbers gets a plain array per worker. A larger one is split into 128 partitions shared by
+// all workers, filled in batches: arrays again if most numbers can occur, else hash tables.
+// Where only the presence of a number matters, one bit each is enough.
+
+@derive(Copy, std.Eq) pub enum Mode { Dense, Direct, Hash, Bits, DenseBits }
+@derive(Copy, std.Eq) pub enum Step { Add, AddFloat, Min, Max }
+
+/// `steps` says how each state takes in the value of node `args[j]`. Every slot also counts rows.
+pub struct Layout { mode: Mode, range: u64, steps: Vec<Step>, args: Vec<u64>, packed: bool }
+
+/// Up to this many words, each worker gets its own array.
+const DENSE_WORDS: u64 = 524288
+const LOCAL_BITS: u64 = 4194304
+/// 1 GB.
+const MAX_BITS: u64 = 8589934592
+/// Partitioned tables may use this many words in total: 2 GB.
+pub const MAX_WORDS: u64 = 268435456
+
+/// `rows` bounds the number of groups. `packed`: the only value and the group number fit in 32 bits each.
+/// `distinct`: only which numbers occur matters, not how often.
+pub fn Layout.of(range: u64, move steps: Vec<Step>, move args: Vec<u64>, rows: u64, small: bool, distinct: bool) -> Layout {
+    let words = steps.len() + 1
+    let mode: Mode = if range == 0 { .Hash }
+        else if distinct && range <= LOCAL_BITS { .DenseBits }
+        else if distinct && range / 64 <= rows && range <= MAX_BITS { .Bits }
+        else if range <= DENSE_WORDS / words { .Dense }
+        else if range / 4 <= rows && range <= MAX_WORDS / 4 / words { .Direct } else { .Hash }
+    let packed = small && steps.len() == 1 && range > 0 && range <= 1u64 << 32
+    Layout { mode, range, steps, args, packed }
+}
+
+/// Each worker has its own table, rather than sharing partitions.
+pub fn Layout.local(l: Layout) -> bool { l.mode is .Dense | .DenseBits }
+
+priv fn start(s: Step) -> u64 { if s is .Min { std.u64.MAX } else { 0 } }
+
+@inline(always) priv fn step(s: Step, old: u64, v: u64) -> u64 {
+    match s {
+        .Add => old.wrapping_add(v),
+        .AddFloat => (std.f64.from_bits(old) + std.f64.from_bits(v)).to_bits(),
+        .Min => if v < old { v } else { old },
+        .Max => if v > old { v } else { old },
+    }
+}
+
+// ---- Dense: slots of [count, states...], indexed by group number ----
+
+pub fn dense_new(l: Layout) -> Vec<u64> {
+    if l.mode is .DenseBits { return Vec.filled<u64>(l.range / 64 + 1, 0) }
+    let w = l.steps.len() + 1
+    let d = Vec.filled<u64>(l.range * w, 0)
+    for j in 0..l.steps.len() { if l.steps[j] is .Min { for g in 0..l.range { d[g * w + j + 1] = std.u64.MAX } } }
+    d
+}
+
+@inline(always) @overflow(wrap) priv fn dense_loop(l: Layout, mut d: [u64], at: u64, key: [u64], v: [u64], f: (u64, u64) -> u64) {
+    let n = key.len()
+    let x = v[0..n]
+    let w = l.steps.len() + 1
+    for i in 0..n { let p = key[i] * w + at; d[p] = f(d[p], x[i]) }
+}
+
+pub fn dense_add(l: Layout, mut d: Vec<u64>, key: [u64], regs: Vec<Vec<u64>>) {
+    if l.mode is .DenseBits { for k in key { d[k >> 6] = d[k >> 6] | (1u64 << (k & 63)) }; return }
+    dense_loop(l, mut d, 0, key, key, { (o: u64, _x: u64) -> u64 => o.wrapping_add(1) })
+    for j in 0..l.steps.len() {
+        let v: [u64] = regs[l.args[j]].view_of()
+        match l.steps[j] {
+            .Add => dense_loop(l, mut d, j + 1, key, v, { (o: u64, x: u64) -> u64 => o.wrapping_add(x) }),
+            .Min => dense_loop(l, mut d, j + 1, key, v, { (o: u64, x: u64) -> u64 => if x < o { x } else { o } }),
+            .Max => dense_loop(l, mut d, j + 1, key, v, { (o: u64, x: u64) -> u64 => if x > o { x } else { o } }),
+            .AddFloat => dense_loop(l, mut d, j + 1, key, v, { (o: u64, x: u64) -> u64 => step(.AddFloat, o, x) }),
+        }
+    }
+}
+
+/// The same when all `n` rows belong to group `g`.
+@overflow(wrap) pub fn dense_add_one(l: Layout, mut d: Vec<u64>, g: u64, regs: Vec<Vec<u64>>, n: u64) {
+    let p = g * (l.steps.len() + 1)
+    d[p] = d[p] + n
+    for j in 0..l.steps.len() {
+        let v = regs[l.args[j]].view_of()[0..n]
+        let x = d[p + j + 1]
+        match l.steps[j] {
+            .Add => { let s: u64 = 0; for i in 0..n { s = s + v[i] }; x = x + s }
+            .Min => { for i in 0..n { x = if v[i] < x { v[i] } else { x } } }
+            .Max => { for i in 0..n { x = if v[i] > x { v[i] } else { x } } }
+            .AddFloat => { for i in 0..n { x = step(.AddFloat, x, v[i]) } }
+        }
+        d[p + j + 1] = x
+    }
+}
+
+/// Combines the workers' tables into one.
+pub fn dense_merge(l: Layout, tables: Vec<[u64]>) -> Vec<u64> {
+    let to = dense_new(l)
+    if l.mode is .DenseBits {
+        for t in tables { for i in 0..to.len() { to[i] = to[i] | t[i] } }
+        return to
+    }
+    let w = l.steps.len() + 1
+    for from in tables { for g in 0..l.range { if from[g * w] != 0 {
+        to[g * w] = to[g * w] + from[g * w]
+        for j in 0..l.steps.len() { to[g * w + j + 1] = step(l.steps[j], to[g * w + j + 1], from[g * w + j + 1]) }
+    } } }
+    to
+}
+
+// ---- Partitions. Slots are [count, states...] in Direct mode and [count, key, states...] in Hash mode ----
+
+pub struct Part { slots: Vec<u64>, used: u64, bits: u64, full: bool }
+
+pub fn part_of(l: Layout) -> Part {
+    if l.mode is .Hash { return Part { slots: Vec.filled<u64>(256 * (l.steps.len() + 2), 0), used: 0, bits: 8, full: false } }
+    if l.mode is .Bits { return Part { slots: Vec.filled<u64>((l.range / 512 / PARTS + 1) * 8, 0), used: 0, bits: 0, full: false } }
+    let w = l.steps.len() + 1
+    let n = l.range / PARTS + 1
+    let d = Vec.filled<u64>(n * w, 0)
+    for j in 0..l.steps.len() { if l.steps[j] is .Min { for g in 0..n { d[g * w + j + 1] = std.u64.MAX } } }
+    Part { slots: d, used: 0, bits: 0, full: false }
+}
+
+@inline(always) priv fn hash64(k: u64) -> u64 { let x = k ^ (k >> 32); x.wrapping_mul(0x9e3779b97f4a7c15) }
+@inline(always) priv fn part_no(l: Layout, k: u64) -> u64 { if l.mode is .Hash { hash64(k) >> 57 } else if l.mode is .Bits { (k >> 9) & (PARTS - 1) } else { k & (PARTS - 1) } }
+/// The word of a partition in Bits mode that has the bit for `k`. Partitions take turns by 512 bits.
+@inline(always) priv fn bit_word(k: u64) -> u64 { (k >> 16) * 8 + ((k >> 6) & 7) }
+
+/// The slot of `k`, claimed if it is new. The table must have room.
+@inline(always) priv fn hash_slot(l: Layout, mut p: Part, k: u64) -> u64 {
+    let w = l.steps.len() + 2
+    let mask = (1u64 << p.bits) - 1
+    // The top 7 bits chose the partition, so use the next ones.
+    let i = (hash64(k) << 7) >> (64 - p.bits)
+    loop {
+        let at = i * w
+        if p.slots[at] == 0 {
+            p.slots[at + 1] = k
+            for j in 0..l.steps.len() { p.slots[at + 2 + j] = start(l.steps[j]) }
+            p.used = p.used + 1
+            return at
+        }
+        if p.slots[at + 1] == k { return at }
+        i = (i + 1) & mask
+    }
+}
+
+/// Makes room for `more` keys, unless that would take all tables over the limit.
+priv fn reserve(l: Layout, mut p: Part, more: u64, total: std.sync.Atomic<u64>) {
+    let w = l.steps.len() + 2
+    while !p.full && (p.used + more) * 2 > 1u64 << p.bits {
+        let words = (1u64 << p.bits) * w
+        if total.fetch_add(words, std.sync.Ordering.Relaxed) + words > MAX_WORDS { p.full = true; return }
+        let old = std.mem.replace(mut p.slots, Vec.filled<u64>(words * 2, 0))
+        p.bits = p.bits + 1
+        p.used = 0
+        let i: u64 = 0
+        while i < words {
+            if old[i] != 0 { let at = hash_slot(l, mut p, old[i + 1]); for j in 0..w { p.slots[at + j] = old[i + j] } }
+            i = i + w
+        }
+    }
+}
+
+/// Adds a batch: rows of [key, values...], or one word `key << 32 | value` if packed.
+priv fn part_add(l: Layout, mut p: Part, batch: [u64], total: std.sync.Atomic<u64>) {
+    let n = l.steps.len()
+    let w = if l.packed { 1u64 } else { n + 1 }
+    if l.mode is .Bits { for k in batch { let i = bit_word(k); p.slots[i] = p.slots[i] | (1u64 << (k & 63)) }; return }
+    let hash = l.mode is .Hash
+    if hash { reserve(l, mut p, batch.len() / w, total); if p.full { return } }
+    let first: u64 = if hash { 2 } else { 1 }
+    if l.packed && !hash && l.steps[0] is .Add {
+        for x in batch { let at = (x >> 32) / PARTS * 2; p.slots[at] = p.slots[at].wrapping_add(1); p.slots[at + 1] = p.slots[at + 1].wrapping_add(x & 0xffffffff) }
+        return
+    }
+    let i: u64 = 0
+    while i < batch.len() {
+        let k = if l.packed { batch[i] >> 32 } else { batch[i] }
+        let at = if hash { hash_slot(l, mut p, k) } else { k / PARTS * (n + 1) }
+        p.slots[at] = p.slots[at].wrapping_add(1)
+        for j in 0..n {
+            let v = if l.packed { batch[i] & 0xffffffff } else { batch[i + 1 + j] }
+            p.slots[at + first + j] = step(l.steps[j], p.slots[at + first + j], v)
+        }
+        i = i + w
+    }
+}
+
+/// A worker's write buffers, one per partition.
+pub struct Buffers { items: Vec<u64>, lens: Vec<u64>, room: u64 }
+
+pub fn Buffers.of(l: Layout) -> Buffers {
+    let w = if l.packed { 1u64 } else { l.steps.len() + 1 }
+    let room = std.num.max(2048 / w, 128) * w
+    Buffers { items: Vec.filled<u64>(PARTS * room, 0), lens: Vec.filled<u64>(PARTS, 0), room }
+}
+
+priv fn Buffers.flush(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, p: u64, total: std.sync.Atomic<u64>) {
+    let batch: [u64] = s.items.view_of()[p * s.room..p * s.room + s.lens[p]]
+    parts[p].with { mut m => part_add(l, mut m, batch, total) }
+    s.lens[p] = 0
+}
+
+pub fn Buffers.finish(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, total: std.sync.Atomic<u64>) {
+    for p in 0..PARTS { if s.lens[p] > 0 { Buffers.flush(mut s, l, parts, p, total) } }
+}
+
+pub fn Buffers.add(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, key: [u64], regs: Vec<Vec<u64>>, total: std.sync.Atomic<u64>) {
+    let n = l.steps.len()
+    let w = if l.packed { 1u64 } else { n + 1 }
+    let none = Vec.new<u64>()
+    let v: [u64] = if n > 0 { regs[l.args[0]].view_of() } else { none.view_of() }
+    for i in 0..key.len() {
+        let p = part_no(l, key[i])
+        let at = p * s.room + s.lens[p]
+        if l.packed { s.items[at] = (key[i] << 32) | v[i] } else {
+            s.items[at] = key[i]
+            if n > 0 { s.items[at + 1] = v[i] }
+            for j in 1..std.num.max(n, 1) { s.items[at + 1 + j] = regs[l.args[j]][i] }
+        }
+        s.lens[p] = s.lens[p] + w
+        if s.lens[p] == s.room { Buffers.flush(mut s, l, parts, p, total) }
+    }
+}
+
+/// The group number and position of each used slot. The count is at the position; the states follow
+/// after `first_state(l)` words.
+pub fn used_slots(l: Layout, p: Part, part: u64) -> Vec<(u64, u64)> {
+    let w = l.steps.len() + first_state(l)
+    let v = Vec.new<(u64, u64)>()
+    for i in 0..p.slots.len() / w { if p.slots[i * w] != 0 { v.push((if l.mode is .Hash { p.slots[i * w + 1] } else { i * PARTS + part }, i * w)) } }
+    v
+}
+pub fn first_state(l: Layout) -> u64 { if l.mode is .Hash { 2 } else { 1 } }
+
+/// Finished tables of any mode but Hash, readable by group number.
+pub struct Counts { layout: Layout, local: Vec<u64>, parts: Vec<Part> }
+
+@inline(always) priv fn Counts.at(c: Counts, k: u64) -> u64 { if c.layout.mode is .Dense { c.local[k] } else { c.parts[k & (PARTS - 1)].slots[k >> 7] } }
+
+/// How many rows, or if `distinct` how many different numbers, there are from `lo` up to `hi`.
+priv fn Counts.total(c: Counts, lo: u64, hi: u64, distinct: bool) -> u64 {
+    let n: u64 = 0
+    let bits = c.layout.mode is .Bits
+    if !bits && !(c.layout.mode is .DenseBits) {
+        for k in lo..hi { let x = c.at(k); n = n + (if distinct { std.num.min(x, 1) } else { x }) }
+        return n
+    }
+    let k = lo
+    while k < hi {
+        let end = std.num.min((k | 63) + 1, hi)
+        let x = if bits { c.parts[part_no(c.layout, k)].slots[bit_word(k)] } else { c.local[k >> 6] }
+        x = x >> (k & 63)
+        if end - k < 64 { x = x & ((1u64 << (end - k)) - 1) }
+        n = n + x.popcount()
+        k = end
+    }
+    n
+}
+
+/// A stretch of one group's numbers and its total.
+@derive(Copy) pub struct Run { group: u64, lo: u64, hi: u64, n: u64 }
+
+/// Totals for each group of `width` numbers, in order. Large groups come in several runs.
+pub fn Counts.runs(c: Counts, width: u64, distinct: bool) -> Vec<Run> needs { std.tasks.Tasks } {
+    let all = c.layout.range
+    let piece = all / 512 + 1
+    let found = std.tasks.par_map_dynamic(numbers(512), 1, { j =>
+        let v = Vec.new<Run>()
+        let k = std.num.min(j * piece, all)
+        let end = std.num.min(k + piece, all)
+        while k < end {
+            let g = k / width
+            let hi = std.num.min((g + 1) * width, end)
+            let n = c.total(k, hi, distinct)
+            if n > 0 { v.push(Run { group: g, lo: k, hi, n }) }
+            k = hi
+        }
+        v
+    })
+    let out = Vec.new<Run>()
+    for v in found { for x in v { out.push(x) } }
+    out
+}
+
+/// The number that row `left` of a run, counted from 0, has.
+pub fn Counts.find(c: Counts, r: Run, left: u64) -> u64 {
+    let k = r.lo
+    let skip = left
+    while c.at(k) <= skip { skip = skip - c.at(k); k = k + 1 }
+    k
+}

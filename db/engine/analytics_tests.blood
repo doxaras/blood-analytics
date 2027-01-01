@@ -1,0 +1,403 @@
+namespace engine
+
+// Each analysis against a second, plainly different way of getting the same answer, on journeys that
+// fill several blocks, and small cases worked out by hand.
+
+const NUSERS: u64 = 20000
+const NDAYS: u64 = 60
+
+priv fn journeys() -> Chunk { gen_journeys(NUSERS, NDAYS, 7) }
+
+/// Every user's events, gathered one row at a time.
+priv fn by_user(c: Chunk) -> Vec<Vec<(u64, u64, u64)>> {
+    let ks: [u8] = c.kind.view_of()
+    let cs: [u8] = c.country.view_of()
+    let out = Vec.new<Vec<(u64, u64, u64)>>()
+    for _ in 0..NUSERS { out.push(Vec.new<(u64, u64, u64)>()) }
+    for i in 0..ks.len() {
+        let u = u32_at(c.user, i).to_u64()
+        out[u].push(ev(u, u64_at(c.ts, i), ks[i].to_u64(), cs[i].to_u64(), u32_at(c.price, i).to_u64(), u32_at(c.dur, i).to_u64()))
+    }
+    for u in 0..out.len() { out[u].sort() }
+    out
+}
+
+/// A funnel the slow way: from every possible first step, take each next step as early as possible.
+/// Returns the depth reached and, if the user finished, how long their first time through took.
+priv fn brute_funnel(run: [(u64, u64, u64)], steps: [u64], window: u64, from: u64, to: u64) -> (u64, Option<u64>) {
+    let depth: u64 = 0
+    let end: u64 = std.u64.MAX
+    let took: u64 = 0
+    for a in 0..run.len() {
+        let began = ev_ts(run[a])
+        if ev_kind(run[a]) != steps[0] || began < from || began >= to { continue }
+        let l: u64 = 1
+        let last = a
+        let j = a + 1
+        while l < steps.len() && j < run.len() {
+            let at = ev_ts(run[j])
+            if ev_kind(run[j]) == steps[l] && at < to && at - began <= window { l = l + 1; last = j }
+            j = j + 1
+        }
+        depth = std.num.max(depth, l)
+        // Later starts come later in the loop, so `<=` keeps the shortest way to the first finish.
+        if l == steps.len() && last <= end { end = last; took = ev_ts(run[last]) - began }
+    }
+    (depth, if end == std.u64.MAX { .None } else { .Some(took) })
+}
+
+test "funnels match trying every start" {
+    let c = journeys()
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    assert blocks(t) > 2
+    let users = by_user(c)
+    let from = BASE_MS + 10 * DAY_MS + 12345
+    let to = BASE_MS + 40 * DAY_MS
+    provide { std.tasks.PoolTasks } {
+        for (steps, window) in [([VIEW, CART, PURCHASE].to_vec(), 600000u64), ([VIEW, VIEW, VIEW].to_vec(), 100000u64), ([VIEW, SIGNUP, CART, CHECKOUT, PURCHASE].to_vec(), 30 * DAY_MS)] {
+            let want = Vec.filled<u64>(steps.len(), 0)
+            let times = Vec.new<u64>()
+            for u in users {
+                let (depth, took) = brute_funnel(u, steps, window, from, to)
+                for l in 0..depth { want[l] = want[l] + 1 }
+                if took is .Some(ms) { times.push(ms) }
+            }
+            times.sort()
+            let s = Scope.all(data_end(t))
+            s.from = from
+            s.to = to
+            let (reached, median) = funnel(t, s, steps.clone(), window)
+            assert want[steps.len() - 1] > 0
+            for l in 0..steps.len() { assert reached[l] == want[l] }
+            assert (median ?? 0) == times[times.len() / 2]
+        }
+    }
+}
+
+test "reports count distinct users and buyers per row and again for the total" {
+    let c = journeys()
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    let users = by_user(c)
+    // By week: users, buyers, sessions, orders and revenue.
+    let seen = Set.new<u64>()
+    let bought = Set.new<u64>()
+    let want = Map.new<u64, Cell>()
+    let everyone: u64 = 0
+    let buyers: u64 = 0
+    let sessions_in_all: u64 = 0
+    for u in 0..users.len() {
+        if users[u].len() == 0 { continue }
+        everyone = everyone + 1
+        let any_buy = false
+        let last: u64 = 0
+        for e in users[u] {
+            let w = period_index(ev_ts(e), Period.Week)
+            let w0 = want.lookup(w) ?? NO_CELL
+            if seen.insert(w * 1000000 + u) { w0.users = w0.users + 1 }
+            if last == 0 || ev_ts(e) - last > SESSION_GAP_MS { w0.sessions = w0.sessions + 1; sessions_in_all = sessions_in_all + 1 }
+            if ev_kind(e) == PURCHASE {
+                any_buy = true
+                w0.orders = w0.orders + 1
+                w0.revenue = w0.revenue + ev_price(e)
+                if bought.insert(w * 1000000 + u) { w0.buyers = w0.buyers + 1 }
+            }
+            w0.events = w0.events + 1
+            want.insert(w, w0)
+            last = ev_ts(e)
+        }
+        if any_buy { buyers = buyers + 1 }
+    }
+    provide { std.tasks.PoolTasks } {
+        let (rows, total) = report(t, Scope.all(data_end(t)), Dimension.Time(Period.Week), Vec.filled<bool>(256, true))
+        assert rows.len() == want.len()
+        let summed: u64 = 0
+        for (w, got) in rows {
+            let x = want.lookup(w) ?? NO_CELL
+            assert got.events == x.events && got.users == x.users && got.buyers == x.buyers && got.sessions == x.sessions
+            assert got.orders == x.orders && got.revenue == x.revenue
+            summed = summed + got.users
+        }
+        assert total.users == everyone && total.buyers == buyers && total.sessions == sessions_in_all
+        // Summing the weekly users would count returning ones again.
+        assert summed > total.users
+    }
+}
+
+test "retention, sessions, rfm and segments match a walk over each user" {
+    let c = journeys()
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    let users = by_user(c)
+    let now = data_end(t)
+    // Weekly cohorts by signup, returning with any event.
+    let sizes = Map.new<u64, u64>()
+    let week1 = Map.new<u64, u64>()
+    // Sessions and bounces.
+    let n: u64 = 0
+    let bounces: u64 = 0
+    // Buyers, and who matches `did purchase and not did refund` or `spent >= 20000 in 14d`.
+    let buyers: u64 = 0
+    let money: u64 = 0
+    let hit: u64 = 0
+    for u in users {
+        if u.len() == 0 { continue }
+        let cohort: u64 = 0
+        let returned = false
+        let size: u64 = 0
+        let last: u64 = 0
+        let bought = false
+        let refunded = false
+        let recent: u64 = 0
+        for e in u {
+            if cohort == 0 && ev_kind(e) == SIGNUP { cohort = period_index(ev_ts(e), Period.Week) }
+            else if cohort != 0 && period_index(ev_ts(e), Period.Week) == cohort + 1 { returned = true }
+            if last == 0 || ev_ts(e) - last > SESSION_GAP_MS {
+                if size == 1 { bounces = bounces + 1 }
+                n = n + 1
+                size = 0
+            }
+            size = size + 1
+            last = ev_ts(e)
+            if ev_kind(e) == PURCHASE {
+                bought = true
+                money = money + ev_price(e)
+                if ev_ts(e) >= now - 14 * DAY_MS { recent = recent + ev_price(e) }
+            }
+            if ev_kind(e) == REFUND { refunded = true }
+        }
+        if size == 1 { bounces = bounces + 1 }
+        if cohort != 0 {
+            sizes.insert(cohort, (sizes.lookup(cohort) ?? 0) + 1)
+            if returned { week1.insert(cohort, (week1.lookup(cohort) ?? 0) + 1) }
+        }
+        if bought { buyers = buyers + 1 }
+        if bought && !refunded || recent >= 20000 { hit = hit + 1 }
+    }
+    provide { std.tasks.PoolTasks } {
+        let cohorts = retention(t, Scope.all(now), Period.Week, 4, SIGNUP, 256)
+        assert cohorts.len() == sizes.len()
+        for x in cohorts { assert x.size == (sizes.lookup(x.period) ?? 0) && x.back[0] == (week1.lookup(x.period) ?? 0) }
+        let s = sessions(t, Scope.all(now), SESSION_GAP_MS)
+        assert s.sessions == n && s.bounces == bounces && s.events == t.rows
+        let buying: u64 = 0
+        let paid: u64 = 0
+        for g in rfm(t, Scope.all(now)) { buying = buying + g.users; paid = paid + g.revenue }
+        assert buying == buyers && paid == money
+        let scope = Scope.all(now)
+        scope.within = [Term.Did { kind: PURCHASE, least: 1, days: 0 }, Term.Did { kind: REFUND, least: 1, days: 0 }, Term.Not, Term.And, Term.Spent { least: 20000, days: 14 }, Term.Or]
+        let (got, all, _) = segment(t, scope)
+        assert got == hit && hit > 0 && got < all
+        assert say(t, "segment (did purchase and not did refund) or spent >= 20000 in 14d")
+            == "users\tof\tpercent\trevenue\n${hit}\t${all}\t${percent_text(hit, all)}\t${revenue_of(users, now)}\n"
+    }
+}
+
+/// Revenue of the users who match the condition used above.
+priv fn revenue_of(users: Vec<Vec<(u64, u64, u64)>>, now: u64) -> u64 {
+    let total: u64 = 0
+    for u in users {
+        let money: u64 = 0
+        let recent: u64 = 0
+        let bought = false
+        let refunded = false
+        for e in u {
+            if ev_kind(e) == PURCHASE { bought = true; money = money + ev_price(e); if ev_ts(e) >= now - 14 * DAY_MS { recent = recent + ev_price(e) } }
+            if ev_kind(e) == REFUND { refunded = true }
+        }
+        if bought && !refunded || recent >= 20000 { total = total + money }
+    }
+    total
+}
+
+priv fn push_row(mut c: Chunk, user: u32, at: u64, kind: u64, price: u32) {
+    c.ts.push_u64_le(BASE_MS + at); c.user.push_u32_le(user); c.kind.push_byte(kind.to_u8())
+    c.country.push_byte(0); c.dur.push_u32_le(10); c.price.push_u32_le(price)
+}
+
+/// User 1 views, carts and buys in one visit and is back two days later. User 2 views and carts, and
+/// buys a day later, after a return. User 3 only views.
+priv fn three() -> Chunk {
+    let c = empty_chunk()
+    push_row(mut c, 1, 0, VIEW, 0); push_row(mut c, 1, 1000, CART, 0); push_row(mut c, 1, 5000, PURCHASE, 300)
+    push_row(mut c, 2, 6000, VIEW, 0); push_row(mut c, 2, 8000, CART, 0); push_row(mut c, 3, 9000, VIEW, 0)
+    push_row(mut c, 2, DAY_MS + 8000, PURCHASE, 100); push_row(mut c, 2, DAY_MS + 9000, REFUND, 100)
+    push_row(mut c, 1, 2 * DAY_MS, VIEW, 0)
+    c
+}
+
+priv fn say(t: Table, line: str) -> str needs { std.tasks.Tasks } { run_analytics(t, line) catch { AnalyticsError { what } => "! ${what}" } }
+
+test "worked by hand" {
+    let pk = encode(three(), 0)
+    let t = table_of(pk.data, pk.index)
+    provide { std.tasks.PoolTasks } {
+        assert say(t, "funnel view>cart>purchase within=1h")
+            == "step\tevent\tusers\tpercent_of_first\tpercent_of_previous\n1\tview\t3\t100.00\t100.00\n2\tcart\t2\t66.67\t66.67\n3\tpurchase\t1\t33.33\t50.00\nmedian_seconds_to_finish\t5.00\n"
+        assert say(t, "funnel view>cart>purchase within=2d").contains("3\tpurchase\t2\t66.67\t100.00\n")
+        assert say(t, "report users,revenue,net_revenue,aov,conversion by day")
+            == "day\tusers\trevenue\tnet_revenue\taov\tconversion\n2025-12-01\t3\t300\t300\t300.00\t33.33\n2025-12-02\t1\t100\t0\t100.00\t100.00\n2025-12-03\t1\t0\t0\t-\t0.00\ntotal\t3\t400\t300\t200.00\t66.67\n"
+        assert say(t, "report users,events from=2025-12-02 to=2025-12-03 compare")
+            == "range\tusers\tevents\ntotal\t1\t2\nprevious\t3\t6\nchange\t-66.7%\t-66.7%\n"
+        assert say(t, "retention period=day periods=2")
+            == "cohort\tusers\tday_1\tday_2\n2025-12-01\t3\t33.33\t33.33\n"
+        assert say(t, "paths top=1") == "from\tto\ttimes\tpercent_of_from\nview\tcart\t2\t50.00\n"
+        assert say(t, "sessions").contains("sessions\t5\nusers\t3\n")
+        assert say(t, "segment did cart in 1d").contains("\n0\t3\t")
+        assert say(t, "segment did refund in 1d").contains("\n1\t3\t")
+        assert say(t, "report users where did purchase").ends_with("total\t2\n")
+        assert say(t, "funnel view>cart where not did refund").contains("1\tview\t2\t100.00")
+    }
+}
+
+test "answers don't depend on the order rows arrived in" {
+    let c = journeys()
+    let n = c.kind.len()
+    // Rows split into two halves that overlap in time, as with late events.
+    let odd = empty_chunk()
+    let even = empty_chunk()
+    for i in 0..n { if i % 2 == 0 { add_rows(mut even, slice_rows(c, i, i + 1)) } else { add_rows(mut odd, slice_rows(c, i, i + 1)) } }
+    let a = encode(c, 0)
+    let first = encode(odd, 0)
+    let second = encode(even, first.data.len())
+    let data = first.data.clone()
+    data.push_bytes(second.data)
+    let index = first.index.clone()
+    index.push_bytes(second.index)
+    let t = table_of(a.data, a.index)
+    let u = table_of(data, index)
+    provide { std.tasks.PoolTasks } {
+        for q in ["funnel view>cart>purchase", "report users,sessions,revenue by week", "retention first=signup", "paths", "rfm"] {
+            assert say(t, q) == say(u, q)
+        }
+    }
+}
+
+test "dates, empty tables and nonsense" {
+    for (y, m, d) in [(1970u64, 1u64, 1u64), (2000, 2, 29), (2026, 12, 31), (2099, 3, 1)] { assert civil_from_days(days_from_civil(y, m, d)) == (y, m, d) }
+    assert date_text(period_index(BASE_MS, Period.Day)) == "2025-12-01"
+    assert period_label(period_index(BASE_MS + 6 * DAY_MS, Period.Week), Period.Week) == "2025-12-01"
+    let none = table_of([], [])
+    let pk = encode(three(), 0)
+    let t = table_of(pk.data, pk.index)
+    provide { std.tasks.PoolTasks } {
+        for q in ["metrics", "report users,aov by month", "funnel view>cart", "retention", "sessions", "paths", "rfm", "segment did view"] {
+            assert !say(none, q).starts_with("!")
+        }
+        let bad = [
+            "", "nope", "report", "report bogus", "report users by shoe", "funnel view", "funnel view>teleport", "segment",
+            "segment did", "segment did view >=", "segment ( did view", "segment did view in 1h", "report users where",
+            "report users last=7", "report users from=2026-02-30", "report users from=2026-01-02 to=2026-01-01",
+            "report users last=7d from=2026-01-01", "report users compare", "report sessions kind=view",
+            "retention periods=61", "sessions kind=view", "report users =", "report users country=999",
+        ]
+        for q in bad { assert say(t, q).starts_with("!") }
+        let deep = "segment "
+        for _ in 0..100000u64 { deep.push("not ") }
+        assert say(t, deep).starts_with("!")
+        // Extreme but legal values must not trap.
+        for q in ["report users last=100000d compare", "paths top=18446744073709551615", "segment spent >= 18446744073709551615 in 100000d", "funnel view>cart within=100000d"] {
+            let _ = say(t, q)
+        }
+        // Token soup.
+        let parts = ["report", "funnel", "segment", "did", "view", "not", "and", "(", ")", ">=", "in", "7d", "where", "by", "day", "users", "=", "from=", "3", "-", ">", "view>cart", "spent", "last=1d", "compare"]
+        for i in 0..4000u64 {
+            let q = ""
+            for j in 0..mix64(i) % 9 { q.push(parts[mix64(i * 31 + j) % 25]); q.push(" ") }
+            let _ = say(t, q)
+        }
+    }
+}
+
+test "a pause of exactly the gap keeps the session, and a step exactly at the window counts" {
+    let c = empty_chunk()
+    push_row(mut c, 1, 0, VIEW, 0); push_row(mut c, 1, SESSION_GAP_MS, CART, 0); push_row(mut c, 1, 2 * SESSION_GAP_MS + 1, VIEW, 0)
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    provide { std.tasks.PoolTasks } {
+        assert say(t, "sessions").contains("sessions\t2\n")
+        assert say(t, "funnel view>cart within=30m").contains("2\tcart\t1\t")
+        assert say(t, "funnel view>cart within=1799s").contains("2\tcart\t0\t")
+    }
+}
+
+test "rfm scores match ranking one buyer at a time" {
+    let c = gen_journeys(3000, 45, 3)
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    let ks: [u8] = c.kind.view_of()
+    let now = data_end(t)
+    let last = Map.new<u64, u64>()
+    let freq = Map.new<u64, u64>()
+    let cash = Map.new<u64, u64>()
+    for i in 0..ks.len() { if ks[i].to_u64() == PURCHASE {
+        let u = u32_at(c.user, i).to_u64()
+        last.insert(u, u64_at(c.ts, i))
+        freq.insert(u, (freq.lookup(u) ?? 0) + 1)
+        cash.insert(u, (cash.lookup(u) ?? 0) + u32_at(c.price, i).to_u64())
+    } }
+    let users = last.keys_view().to_vec()
+    let n = users.len()
+    let want = Map.new<str, u64>()
+    for u in users {
+        let days = (now - (last.lookup(u) ?? 0)) / DAY_MS
+        // Others away at least as long, and twice the mid-rank of the money spent.
+        let staler: u64 = 0
+        let poorer: u64 = 0
+        for v in users {
+            if v != u && (now - (last.lookup(v) ?? 0)) / DAY_MS >= days { staler = staler + 1 }
+            let m = cash.lookup(v) ?? 0
+            poorer = poorer + (if m < (cash.lookup(u) ?? 0) { 2u64 } else if m == (cash.lookup(u) ?? 0) { 1u64 } else { 0u64 })
+        }
+        let name = rfm_name(1 + 5 * staler / n, std.num.min(freq.lookup(u) ?? 0, 5), 1 + 5 * poorer / (2 * n))
+        want.insert(name.clone(), (want.lookup(name) ?? 0) + 1)
+    }
+    provide { std.tasks.PoolTasks } {
+        assert want.len() > 3
+        for g in rfm(t, Scope.all(now)) { assert g.users == (want.lookup(g.name) ?? 0) }
+    }
+}
+
+test "filters: country, kind, and a condition judged on all history inside a date range" {
+    let c = gen_journeys(3000, 45, 11)
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    let ks: [u8] = c.kind.view_of()
+    let cs: [u8] = c.country.view_of()
+    let from = BASE_MS + 20 * DAY_MS
+    let buyers = Set.new<u32>()
+    for i in 0..ks.len() { if ks[i].to_u64() == PURCHASE { let _ = buyers.insert(u32_at(c.user, i)) } }
+    let home: u64 = 0
+    let searches: u64 = 0
+    let late = Set.new<u32>()
+    let late_events: u64 = 0
+    for i in 0..ks.len() {
+        if cs[i] == 0 { home = home + 1 }
+        if ks[i].to_u64() == SEARCH { searches = searches + 1 }
+        // A purchase before `from` still makes someone a buyer.
+        if u64_at(c.ts, i) >= from && buyers.contains(u32_at(c.user, i)) { late_events = late_events + 1; let _ = late.insert(u32_at(c.user, i)) }
+    }
+    provide { std.tasks.PoolTasks } {
+        assert say(t, "report events country=0") == "range\tevents\ntotal\t${home}\n"
+        // With a condition the scan can't drop other countries, so the analysis has to.
+        assert say(t, "report events country=0 where did view") == "range\tevents\ntotal\t${home}\n"
+        assert say(t, "report events by country").contains("\n0\t${home}\n")
+        assert say(t, "report events kind=search") == "range\tevents\ntotal\t${searches}\n"
+        assert say(t, "report events by kind").contains("\nsearch\t${searches}\n")
+        assert say(t, "report users,events from=2025-12-21 where did purchase") == "range\tusers\tevents\ntotal\t${late.len()}\t${late_events}\n"
+    }
+}
+
+test "buyers who all bought once just now are new, not lost" {
+    let c = empty_chunk()
+    for u in 0..10u64 { push_row(mut c, u.to_u32(), u * 1000, PURCHASE, 500) }
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    provide { std.tasks.PoolTasks } {
+        assert say(t, "rfm").contains("\nnew\t10\t10\t5000\t")
+        assert say(t, "report users kind=purchase") == "range\tusers\ntotal\t10\n"
+        assert say(t, "report conversion kind=view").starts_with("!")
+        assert say(t, "report revenue from=1 to=4102444800000 compare").starts_with("!")
+    }
+}

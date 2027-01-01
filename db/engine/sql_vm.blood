@@ -1,0 +1,167 @@
+namespace engine
+
+// Evaluates expressions over up to 4,096 rows at a time: one register of u64 per node.
+
+const SIGN: u64 = 1u64 << 63
+
+pub struct Vm {
+    regs: Vec<Vec<u64>>,
+    /// A register is current if its number here is `stamp`.
+    done: Vec<u64>,
+    stamp: u64,
+    /// The value a register is entirely filled with, if it is.
+    fill: Vec<Option<u64>>,
+}
+
+pub fn Vm.new(nodes: [Node]) -> Vm {
+    let v = Vm { regs: [], done: Vec.filled<u64>(nodes.len(), 0), stamp: 0, fill: [] }
+    for _ in 0..nodes.len() { v.regs.push(Vec.filled<u64>(CHUNK, 0)); v.fill.push(.None) }
+    v
+}
+
+/// Forgets all values: the next rows are different ones.
+pub fn Vm.next(mut vm: Vm) { vm.stamp = vm.stamp + 1 }
+
+/// Marks a column's register as just loaded.
+pub fn Vm.loaded(mut vm: Vm, i: u64) { vm.done[i] = vm.stamp; vm.fill[i] = .None }
+
+/// Computes node `i` for `n` rows. Columns it needs must be loaded, except where `r` shows that a
+/// node has only one possible value.
+pub fn Vm.run(mut vm: Vm, nodes: [Node], r: [Range], i: u64, n: u64) fails { SqlError } {
+    if vm.done[i] == vm.stamp { return }
+    let x = nodes[i]
+    if x.op is .Const || r[i].one() {
+        let k = if x.op is .Const { x.k } else { r[i].lo.to_u64() }
+        let same = if vm.fill[i] is .Some(old) { old == k } else { false }
+        if !same { fill64(mut vm.regs[i], k); vm.fill[i] = .Some(k) }
+        vm.done[i] = vm.stamp
+        return
+    }
+    assert !(x.op is .Col)
+    Vm.run(mut vm, nodes, r, x.a, n)?
+    Vm.run(mut vm, nodes, r, x.b, n)?
+    if x.op is .If { Vm.run(mut vm, nodes, r, x.c, n)? }
+    let out = std.mem.replace(mut vm.regs[i], Vec.new<u64>())
+    compute(x, nodes[x.a].ty, nodes[x.b].ty, vm.regs[x.a].view_of()[0..n], vm.regs[x.b].view_of()[0..n], vm.regs[x.c].view_of(), mut out)?
+    vm.regs[i] = move out
+    vm.fill[i] = .None
+    vm.done[i] = vm.stamp
+}
+
+@inline(always) priv fn map2(a: [u64], b: [u64], mut out: [u64], f: (u64, u64) -> u64) {
+    let n = a.len()
+    let y = b[0..n]
+    assert out.len() >= n
+    for i in 0..n { out[i] = f(a[i], y[i]) }
+}
+@inline(always) priv fn bit(x: bool) -> u64 { if x { 1u64 } else { 0u64 } }
+@inline(always) priv fn flt(x: u64) -> f64 { std.f64.from_bits(x) }
+
+priv fn compute(x: Node, ta: Ty, tb: Ty, a: [u64], b: [u64], c: [u64], mut out: [u64]) fails { SqlError } {
+    let float = ta is .F
+    let mixed = ta != tb
+    // Flipping the sign bit makes signed order unsigned.
+    let s: u64 = if ta is .I && tb is .I { SIGN } else { 0 }
+    let n = a.len()
+    match x.op {
+        .Add => if float { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => (flt(p) + flt(q)).to_bits() }) } else { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => p.wrapping_add(q) }) },
+        .Sub => if float { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => (flt(p) - flt(q)).to_bits() }) } else { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => p.wrapping_sub(q) }) },
+        .Mul => if float { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => (flt(p) * flt(q)).to_bits() }) } else { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => p.wrapping_mul(q) }) },
+        .Div => map2(a, b, mut out, { (p: u64, q: u64) -> u64 => (flt(p) / flt(q)).to_bits() }),
+        .IntDiv | .Mod => {
+            let zero = false
+            for q in b { if q == 0 { zero = true } }
+            if zero { fail SqlError { what: "division by zero" } }
+            let div = x.op is .IntDiv
+            if x.ty is .U {
+                if div { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => p / q }) } else { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => p % q }) }
+            } else {
+                // Dividing by -1 is a negation, which unlike the division can't overflow.
+                map2(a, b, mut out, { (p: u64, q: u64) -> u64 =>
+                    if q == std.u64.MAX { if div { 0u64.wrapping_sub(p) } else { 0u64 } }
+                    else if div { (p.to_i64() / q.to_i64()).to_u64() } else { (p.to_i64() % q.to_i64()).to_u64() }
+                })
+            }
+        }
+        .Eq | .Ne => {
+            let no: u64 = if x.op is .Ne { 1 } else { 0 }
+            if float { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(flt(p) == flt(q)) ^ no }) }
+            else if mixed { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(p == q && p < SIGN) ^ no }) }
+            else { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(p == q) ^ no }) }
+        }
+        .Lt => {
+            if float { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(flt(p) < flt(q)) }) }
+            else if !mixed { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit((p ^ s) < (q ^ s)) }) }
+            else if ta is .U { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(q < SIGN && p < q) }) }
+            else { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(p >= SIGN || p < q) }) }
+        }
+        .Le => {
+            if float { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(flt(p) <= flt(q)) }) }
+            else if !mixed { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit((p ^ s) <= (q ^ s)) }) }
+            else if ta is .U { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(q < SIGN && p <= q) }) }
+            else { map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(p >= SIGN || p <= q) }) }
+        }
+        .And => map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(p != 0) & bit(q != 0) }),
+        .Or => map2(a, b, mut out, { (p: u64, q: u64) -> u64 => bit(p | q != 0) }),
+        .Not => map2(a, b, mut out, { (p: u64, _q: u64) -> u64 => bit(p == 0) }),
+        .If => { for i in 0..n { out[i] = if a[i] != 0 { b[i] } else { c[i] } } }
+        .ToFloat => if ta is .I { map2(a, b, mut out, { (p: u64, _q: u64) -> u64 => p.to_i64().to_f64().to_bits() }) } else { map2(a, b, mut out, { (p: u64, _q: u64) -> u64 => p.to_f64().to_bits() }) },
+        .Up | .Down => {
+            let down: u64 = if x.op is .Down { std.u64.MAX } else { 0 }
+            if float { map2(a, b, mut out, { (p: u64, _q: u64) -> u64 =>
+                // NaN sorts last either way, and -0 equals 0.
+                if flt(p) != flt(p) { std.u64.MAX } else if p == SIGN { SIGN ^ down } else { (if p >= SIGN { ~p } else { p ^ SIGN }) ^ down }
+            }) } else {
+                let f: u64 = if ta is .I { SIGN } else { 0 }
+                map2(a, b, mut out, { (p: u64, _q: u64) -> u64 => p ^ f ^ down })
+            }
+        }
+        .Const | .Col => (),
+    }
+}
+
+/// The value that `Up` mapped to `x`.
+pub fn undo_up(x: u64, ty: Ty) -> u64 { match ty { .U => x, .I => x ^ SIGN, .F => if x >= SIGN { x ^ SIGN } else { ~x } } }
+
+// ---- Kernels: flat loops whose bounds are checked once, so that they vectorize ----
+
+@inline(never) pub fn fill64(mut o: [u64], k: u64) { for i in 0..o.len() { o[i] = k } }
+@inline(never) pub fn widen32(x: [u32], mut o: [u64], n: u64) { assert x.len() >= n && o.len() >= n; for i in 0..n { o[i] = x[i].to_u64() } }
+@inline(never) pub fn widen8(x: [u8], mut o: [u64], n: u64) { assert x.len() >= n && o.len() >= n; for i in 0..n { o[i] = x[i].to_u64() } }
+@inline(never) pub fn copy64(x: [u64], mut o: [u64], n: u64) { assert x.len() >= n && o.len() >= n; for i in 0..n { o[i] = x[i] } }
+
+// The `pick` kernels gather the selected positions. Every position is below 4,096; the mask
+// shows the compiler so, since each source has at least that many entries.
+@inline(never) pub fn pick32(x: [u32], sel: [u32], mut o: [u64], n: u64) { assert x.len() >= CHUNK && sel.len() >= n && o.len() >= n; for i in 0..n { o[i] = x[(sel[i] & 4095).to_u64()].to_u64() } }
+@inline(never) pub fn pick8(x: [u8], sel: [u32], mut o: [u64], n: u64) { assert x.len() >= CHUNK && sel.len() >= n && o.len() >= n; for i in 0..n { o[i] = x[(sel[i] & 4095).to_u64()].to_u64() } }
+@inline(never) pub fn pick64(x: [u64], sel: [u32], mut o: [u64], n: u64) { assert sel.len() >= n && o.len() >= n; for i in 0..n { o[i] = x[sel[i].to_u64()] } }
+/// In place, which works because positions ascend.
+@inline(never) pub fn keep64(mut o: [u64], sel: [u32], n: u64) { assert sel.len() >= n; for i in 0..n { o[i] = o[sel[i].to_u64()] } }
+
+/// Marks positions `from..to`.
+@inline(never) pub fn mark(mut m: [u8], from: u64, to: u64) { assert m.len() >= to && from <= to; for i in 0..from { m[i] = 0 }; for i in from..to { m[i] = 1 } }
+@inline(never) @overflow(wrap) pub fn mark_range(x: [u32], lo: u32, span: u32, not: bool, mut m: [u8], n: u64) {
+    assert x.len() >= n && m.len() >= n
+    let f = if not { 1u8 } else { 0u8 }
+    for i in 0..n { m[i] = m[i] & ((if x[i] - lo <= span { 1u8 } else { 0u8 }) ^ f) }
+}
+@inline(never) pub fn mark_equal(x: [u8], k: u8, not: bool, mut m: [u8], n: u64) {
+    assert x.len() >= n && m.len() >= n
+    let f = if not { 1u8 } else { 0u8 }
+    for i in 0..n { m[i] = m[i] & ((if x[i] == k { 1u8 } else { 0u8 }) ^ f) }
+}
+@inline(never) pub fn mark_table(x: [u8], t: [u8], mut m: [u8], n: u64) { assert x.len() >= n && m.len() >= n && t.len() >= 256; for i in 0..n { m[i] = m[i] & t[x[i].to_u64()] } }
+@inline(never) pub fn mark_true(x: [u64], mut m: [u8], n: u64) { assert x.len() >= n && m.len() >= n; for i in 0..n { m[i] = if x[i] != 0 { 1u8 } else { 0u8 } } }
+
+/// `o[i] = (x[i] - sub) * mul + add`
+@inline(never) @overflow(wrap) pub fn scale(x: [u64], sub: u64, mul: u64, add: u64, mut o: [u64], n: u64) {
+    assert x.len() >= n && o.len() >= n
+    if mul == 1 { for i in 0..n { o[i] = x[i] - sub + add } } else { for i in 0..n { o[i] = (x[i] - sub) * mul + add } }
+}
+/// `o[i] += (x[i] - sub) * mul`
+@inline(never) @overflow(wrap) pub fn scale_add(x: [u64], sub: u64, mul: u64, mut o: [u64], n: u64) { assert x.len() >= n && o.len() >= n; for i in 0..n { o[i] = o[i] + (x[i] - sub) * mul } }
+@inline(never) pub fn keep32(mut o: [u32], sel: [u32], n: u64) { assert sel.len() >= n; for i in 0..n { o[i] = o[sel[i].to_u64()] } }
+@inline(never) pub fn mark_up_to(x: [u64], most: u64, mut m: [u8], n: u64) { assert x.len() >= n && m.len() >= n; for i in 0..n { m[i] = if x[i] <= most { 1u8 } else { 0u8 } } }
+@inline(never) pub fn or_marks(x: [u8], mut m: [u8], n: u64) { assert x.len() >= n && m.len() >= n; for i in 0..n { m[i] = m[i] | x[i] } }
+@inline(never) pub fn and_marks(x: [u8], mut m: [u8], n: u64) { assert x.len() >= n && m.len() >= n; for i in 0..n { m[i] = m[i] & x[i] } }
+@inline(never) pub fn copy32(x: [u32], mut o: [u32], n: u64) { assert x.len() >= n && o.len() >= n; for i in 0..n { o[i] = x[i] } }

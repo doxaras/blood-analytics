@@ -1,0 +1,11 @@
+/// A live terminal dashboard for a running server.
+Package {
+    name: "dash"
+    version: "0.1.0"
+    entry: "dash.main"
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

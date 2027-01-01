@@ -1,0 +1,326 @@
+namespace engine
+
+// Crash tests on std.sim's disk, which keeps only what was synced and tears the rest by seed.
+// Row i of the database is always row i of the generator, so any lost, extra, repeated or
+// changed row shows up when the whole content is compared. Batches from row 21 on have an ID, so
+// that ids.pak is created by a later seal than data.pak.
+
+const DIR: str = "/db"
+const STEP: u64 = 7
+const SEAL: u64 = 20
+
+priv fn rows(from: u64, to: u64) -> Chunk { gen_chunk(from, to, 100000) }
+
+priv fn id(at: u64) -> BatchId { BatchId { hi: at, lo: 7 } }
+
+priv fn add(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    let at = Db.rows(db)
+    if at < 21 { db.append(rows(at, at + STEP))? } else { db.append_ids(rows(at, at + STEP), [id(at)])? }
+}
+
+/// Exactly the IDs of stored batches are known.
+priv fn ids_match(db: Db) -> bool {
+    let at: u64 = 0
+    while at < Db.rows(db) + 3 * STEP {
+        if db.seen(id(at)) != (at >= 21 && at < Db.rows(db)) { return false }
+        at = at + STEP
+    }
+    true
+}
+
+priv fn intact(db: Db) -> bool needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    ids_match(db) && same_rows(Db.read_all(db)?, rows(0, Db.rows(db)))
+}
+
+/// Recovers and checks: every acknowledged row, at most one batch more, whole batches only, all
+/// content right, and still writable afterwards.
+priv fn recovered(acked: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db = Db.open(DIR, SEAL)?
+        let n = Db.rows(db)
+        if n < acked || n > acked + STEP || n % STEP != 0 || !intact(db)? { return false }
+        add(mut db)?
+        let again = Db.open(DIR, SEAL)?
+        Db.rows(again) == n + STEP && intact(again)?
+    } catch { DbError { .. } => false, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+priv fn as_io(e: DbError) -> std.sys.IoError { std.sys.io_of(5, e.what) }
+
+/// Opens the database and appends `n` batches, reporting each acknowledged row count. Rows that
+/// recovery shows count as acknowledged too: a reader may have seen them.
+priv fn work(n: u64, acked: std.sync.Shared<std.sync.Mutex<u64>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db = Db.open(DIR, SEAL)?
+        let found = Db.rows(db)
+        std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = std.num.max(m, found) })
+        for _ in 0..n {
+            let at = Db.rows(db)
+            add(mut db)?
+            std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = at + STEP })
+        }
+    } catch { DbError { what } => fail as_io(DbError { what }), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+priv fn get(acked: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    let n: u64 = 0
+    std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { n = m })
+    n
+}
+
+@derive(Copy) struct Names { created: bool, renamed: bool, on_dir: bool }
+
+/// Fails if a rename or remove could reach the disk before an earlier name change it relies on.
+/// SimFs lands all of a directory's changes together, but real file systems may reorder them.
+priv layer StrictNames(): std.sys.Fs needs { std.sys.Fs } {
+    let st: std.sync.Shared<std.sync.Mutex<Names>> = std.sync.Shared.new_mutex<Names>(Names { created: false, renamed: false, on_dir: false })
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let new = path != DIR && !path.ends_with(".next") && !std.sys.Fs.exists(path)?
+        std.sync.Shared.with_mutex<Names, ()>(st, |mut m: Names| { m = Names { created: m.created || new, renamed: m.renamed, on_dir: path == DIR } })
+        std.sys.Fs.open(path, how)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        std.sync.Shared.with_mutex<Names, ()>(st, |mut m: Names| { if m.on_dir { m = Names { created: false, renamed: false, on_dir: true } } })
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Names, ()>(st, |mut m: Names| {
+            assert !m.created
+            m = Names { created: false, renamed: true, on_dir: false }
+        })
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Names, ()>(st, |mut m: Names| { assert !m.created && !m.renamed })
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// Seven batches from an existing database: several log appends and two seals.
+priv layer Writing(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let acked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn setup() fails { std.sys.IoError } { work(2, acked)? }
+    fn run() fails { std.sys.IoError } { work(7, acked)? }
+    fn verify() -> bool fails { std.sys.IoError } { recovered(get(acked))? }
+}
+
+/// Seals running while batches keep arriving: one append after each step of every seal.
+priv fn work_sealing(n: u64, acked: std.sync.Shared<std.sync.Mutex<u64>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db = Db.open(DIR, 1000)?
+        let note = Db.rows(db)
+        std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = std.num.max(m, note) })
+        for _ in 0..n {
+            append_noted(mut db, acked)?
+            let s = Db.start_seal(mut db)?
+            append_noted(mut db, acked)?
+            let files = write_packs(DIR, s, encode(sort_rows(s.rows), s.at.data_len))?
+            append_noted(mut db, acked)?
+            publish(DIR, s, files)?
+            append_noted(mut db, acked)?
+            Db.finish_seal(mut db, files)
+        }
+    } catch { DbError { what } => fail as_io(DbError { what }), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+priv fn append_noted(mut db: Db, acked: std.sync.Shared<std.sync.Mutex<u64>>) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    add(mut db)?
+    let n = Db.rows(db)
+    std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = n })
+}
+
+priv layer Overlapping(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let acked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn setup() fails { std.sys.IoError } { work_sealing(1, acked)? }
+    fn run() fails { std.sys.IoError } { work_sealing(2, acked)? }
+    fn verify() -> bool fails { std.sys.IoError } { recovered(get(acked))? }
+}
+
+test "power loss while batches arrive during a seal loses no acknowledged row" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, Overlapping } { std.sim.sim_fs_cut_sweep()? }
+    assert s.baseline()
+    assert s.first_bad() == (0u64, false)
+    assert s.passed() && s.edges() > 40
+}
+
+/// The first open and first batches in an empty directory.
+priv layer Creating(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let acked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn setup() fails { std.sys.IoError } { std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = 0 }) }
+    fn run() fails { std.sys.IoError } { work(4, acked)? }
+    fn verify() -> bool fails { std.sys.IoError } { recovered(get(acked))? }
+}
+
+test "power loss at any step of writing and sealing loses no acknowledged row" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, Writing } { std.sim.sim_fs_cut_sweep()? }
+    assert s.baseline()
+    assert s.first_bad() == (0u64, false)
+    assert s.passed() && s.edges() > 40 && s.checks() > 1000
+}
+
+test "power loss at any step of creating a database is recoverable" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, Creating } { std.sim.sim_fs_cut_sweep()? }
+    assert s.baseline()
+    assert s.first_bad() == (0u64, false)
+    assert s.passed() && s.edges() > 20
+}
+
+test "a kill, then a power loss during or after recovery, loses no acknowledged row" { for sealing in [false, true] {
+    // A kill leaves unsynced writes readable. Recovery must not build on them as if they were safe.
+    let checks: u64 = 0
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let acked = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move acked)
+        for k in 1..200u64 {
+            let finished = false
+            // j is the step of recovery at which power fails; 0 is after it completes.
+            for j in 0..12u64 { for seed in 0..4u64 {
+                let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+                std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = 0 })
+                provide { StrictNames } {
+                    work(2, acked)?
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: k, before: false })?
+                    if (try { if sealing { work_sealing(2, acked)? } else { work(4, acked)? } }).is_ok() { finished = true }
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: j, before: true })?
+                    let _ = try work(0, acked)
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                assert recovered(get(acked))?
+                checks = checks + 1
+            } }
+            if finished { break }
+        }
+    }
+    assert checks > 1000
+} }
+
+test "a failed write or sync never loses acknowledged rows, and blocks writes until reopened" {
+    let failures: u64 = 0
+    for at in 1..60u64 { provide { std.sim.SimDisk, std.sys.SimFs } {
+        let acked = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move acked)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+        if (try work(9, acked)).is_err() { failures = failures + 1 }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert recovered(get(acked))?
+    } }
+    assert failures > 30
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let db = Db.open(DIR, SEAL)?
+        db.append(rows(0, 7))?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        assert (try { db.append(rows(7, 14))?; true } catch { std.sys.IoError { .. } => false, DbError { .. } => true }) == false
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert try { db.append(rows(7, 14))?; false } catch { std.sys.IoError { .. } => false, DbError { .. } => true }
+    }
+}
+
+priv fn open_fails() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = Db.open(DIR, 1000)?; false } catch { DbError { .. } => true, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+test "damage to acknowledged data is reported, not dropped" {
+    provide { std.sys.MemFs } {
+        let db = Db.open(DIR, 1000)?
+        for _ in 0..3u64 { add(mut db)? }
+        let wal = std.sys.Fs.read("/db/wal.1")?
+        for at in [2u64, 5, 9, 40, 100] {
+            let bad = wal.clone()
+            bad[at] = bad[at] ^ 1
+            std.sys.Fs.write("/db/wal.1", bad)?
+            assert open_fails()?
+        }
+        std.sys.Fs.write("/db/wal.1", wal)?
+        let ok = Db.open(DIR, 1000)?
+        assert Db.rows(ok) == 21
+        ok.seal()?
+        assert intact(ok)?
+        let data = std.sys.Fs.read("/db/data.pak")?
+        data[10] = data[10] ^ 4
+        std.sys.Fs.write("/db/data.pak", data)?
+        assert try { let _ = Db.read_all(ok)?; false } catch { DbError { .. } => true, std.sys.IoError { .. } => false }
+        // A missing or shortened log followed by a later one is damage too.
+        for (keep, later_empty) in [(0u64, false), (100, false), (100, true)] {
+            std.sys.Fs.remove_tree(DIR)?
+            let d = Db.open(DIR, 1000)?
+            add(mut d)?
+            let _ = d.start_seal()?
+            add(mut d)?
+            let both = Db.open(DIR, 1000)?
+            assert Db.rows(both) == 14 && intact(both)?
+            let old = std.sys.Fs.read("/db/wal.1")?
+            if keep == 0 { std.sys.Fs.remove("/db/wal.1")? } else { old.truncate(keep); std.sys.Fs.write("/db/wal.1", old)? }
+            if later_empty { std.sys.Fs.write("/db/wal.2", Vec.new<u8>())? }
+            assert open_fails()?
+        }
+    }
+    provide { std.sys.MemFs } {
+        let db = Db.open(DIR, 1000)?
+        for _ in 0..3u64 { add(mut db)? }
+        db.seal()?
+        let data = std.sys.Fs.read("/db/data.pak")?
+        // Losing the manifest must never look like an empty database.
+        std.sys.Fs.remove("/db/MANIFEST")?
+        assert open_fails()?
+        assert std.sys.Fs.read("/db/data.pak")?.len() == data.len()
+    }
+}
+
+test "late events are sorted into their block" {
+    provide { std.sys.MemFs } {
+        let db = Db.open(DIR, 1000)?
+        db.append(rows(50, 91))?
+        db.append(rows(0, 50))?
+        db.seal()?
+        assert same_rows(Db.read_all(Db.open(DIR, 1000)?)?, rows(0, 91))
+    }
+}
+
+test "one opener at a time" {
+    provide { std.sys.MemFs } {
+        let a = lock_dir(DIR)?
+        assert (try { std.sys.Fs.close_quiet(lock_dir(DIR)?); true } catch { DbError { .. } => false, std.sys.IoError { .. } => true }) == false
+        std.sys.Fs.close_quiet(move a)
+        std.sys.Fs.close_quiet(lock_dir(DIR)?)
+    }
+}
+
+test "the latest million IDs survive many seals and reopening" {
+    provide { std.sys.MemFs } {
+        let db = Db.open(DIR, 1000)?
+        let n: u64 = 0
+        while n < 2300000 {
+            let ids = Vec.with_capacity<BatchId>(100000)
+            for i in n..n + 100000 { ids.push(id(i)) }
+            db.append_ids(rows(0, 1000), ids)?
+            n = n + 100000
+        }
+        db.append_ids(empty_chunk(), [id(n)])?
+        let again = Db.open(DIR, 1000)?
+        for d in [db, again] {
+            for i in n - IDS_KEPT + 1..=n { assert d.seen(id(i)) }
+            assert !d.seen(id(n + 1)) && !d.seen(id(0))
+        }
+    }
+}
+
+test "rows that pack into no data bytes are still there after a seal" {
+    let c = empty_chunk()
+    for _ in 0..70000u64 {
+        c.ts.push_u64_le(BASE_MS); c.user.push_u32_le(1); c.kind.push_byte(2); c.country.push_byte(3)
+        c.dur.push_u32_le(4); c.price.push_u32_le(5)
+    }
+    let pk = encode(c, 0)
+    assert pk.data.len() == 0 && pk.index.len() > 0
+    provide { std.sys.MemFs } {
+        assert sealed_and_reopened(c) catch { std.sys.IoError { .. } => false, DbError { .. } => false }
+    }
+}
+
+priv fn sealed_and_reopened(c: Chunk) -> bool needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    let db = Db.open("d", std.u64.MAX)?
+    db.append(c)?
+    db.seal()?
+    same_rows(Db.read_all(Db.open("d", std.u64.MAX)?)?, c)
+}

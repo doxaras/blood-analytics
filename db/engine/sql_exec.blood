@@ -1,0 +1,741 @@
+namespace engine
+
+// Runs a plan over a table. Workers claim blocks. For each block, the known ranges of its columns
+// decide which conditions still need checking, whether it can be skipped, and which expressions
+// have a single value there. The rest runs in chunks of 4,096 rows: filter, load, compute, aggregate.
+
+/// Most rows a query may return.
+const MAX_ROWS: u64 = 1000000
+
+/// How a WHERE condition is checked.
+priv enum Check {
+    /// A range of the timestamp, which is sorted within a block.
+    Time { lo: u64, hi: u64 },
+    /// `lo <= column <= lo + span`, or the opposite.
+    Wide { col: u64, lo: u32, span: u32, not: bool },
+    /// Any condition on one of the byte columns, tabulated. `only` is the one value that passes,
+    /// or with `not` the one that fails.
+    Byte { col: u64, table: Vec<u8>, only: Option<u8>, not: bool },
+    /// Any of several conditions of the two kinds above, with their nodes.
+    Any { of: Vec<(u64, Check)> },
+    General,
+}
+
+/// A group key: `(value - lo) * mult` is its part of the group number. `width` 0 means the value is
+/// used as it is, because its range is unknown.
+@derive(Copy) priv struct Key { node: u64, lo: i64, width: u64, mult: u64 }
+
+/// Counts per (group, value) for the exact distinct count and quantiles of one argument.
+priv struct Side { arg: u64, lo: i64, width: u64, layout: Layout }
+
+priv struct Exec {
+    plan: Plan,
+    checks: Vec<Check>,
+    live: Vec<u64>,
+    keys: Vec<Key>,
+    groups: u64,
+    main: Layout,
+    sides: Vec<Side>,
+    /// Where each aggregate's value comes from: a state of `main`, or a side table.
+    from: Vec<u64>,
+    /// Rows to keep, and whether any will do.
+    keep: u64,
+    any: bool,
+}
+
+// ---- Sorted output ----
+
+/// Rows of sort keys followed by output values. Keeps the best `keep`.
+priv struct Top { rows: Vec<u64>, w: u64, keep: u64, sorted: u64, worst: u64 }
+
+priv fn Top.of(p: Plan, keep: u64) -> Top { Top { rows: [], w: p.order.len() + p.select.len(), keep, sorted: p.order.len(), worst: std.u64.MAX } }
+priv fn Top.count(t: Top) -> u64 { t.rows.len() / t.w }
+
+priv fn Top.order(t: Top) -> Vec<u64> {
+    let n = t.count()
+    let idx = Vec.with_capacity<u64>(n)
+    if t.sorted == 0 { for i in 0..n { idx.push(i) }; return idx }
+    let first = Vec.with_capacity<(u64, u64)>(n)
+    for i in 0..n { first.push((t.rows[i * t.w], i)) }
+    let rows: [u64] = t.rows.view_of()
+    let (w, k) = (t.w, t.sorted)
+    first.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        let j: u64 = 1
+        let o = a.0.cmp(b.0)
+        while o is .Equal && j < k { o = rows[a.1 * w + j].cmp(rows[b.1 * w + j]); j = j + 1 }
+        o
+    })
+    for (_, i) in first { idx.push(i) }
+    idx
+}
+
+/// Drops all but the best rows.
+priv fn Top.shrink(mut t: Top) {
+    if t.count() <= t.keep { return }
+    if t.sorted == 0 || t.keep == 0 { t.rows.truncate(t.keep * t.w); return }
+    let idx = t.order()
+    idx.truncate(t.keep)
+    let out = Vec.with_capacity<u64>(t.keep * t.w)
+    for i in idx { for j in 0..t.w { out.push(t.rows[i * t.w + j]) } }
+    t.worst = out[(t.keep - 1) * t.w]
+    t.rows = out
+}
+
+/// Computes the sort keys and output of `n` rows and adds those that may still be among the best.
+priv fn Top.add(mut t: Top, p: Plan, nodes: [Node], r: [Range], mut vm: Vm, n: u64) fails { SqlError } {
+    let cols = Vec.new<u64>()
+    for (o, _) in p.order { vm.run(nodes, r, o, n)?; cols.push(o) }
+    for s in p.select { vm.run(nodes, r, s, n)?; cols.push(s) }
+    for i in 0..n {
+        if t.sorted > 0 && vm.regs[cols[0]][i] > t.worst { continue }
+        for c in cols { t.rows.push(vm.regs[c][i]) }
+    }
+    if t.count() > t.keep + std.num.max(t.keep, 1024) { t.shrink() }
+}
+
+// ---- Setup ----
+
+priv fn column_ranges(t: Table, b: u64) -> Vec<Range> {
+    let v = Vec.new<Range>()
+    for c in 0..6u64 {
+        let z: u64 = match c { 0 => 0, 4 => 2, 5 => 4, _ => 9 }
+        if z < 9 { v.push(if zone(t, b, z + 1) > 1u64 << 62 { ANY } else { range_of(zone(t, b, z).to_i64(), zone(t, b, z + 1).to_i64()) }) } else {
+            let lo = meta(t, b, c, 1)
+            let most: u64 = if c == USER { std.u32.MAX.to_u64() } else { 255 }
+            v.push(range_of(lo.to_i64(), std.num.min(lo + (1u64 << meta(t, b, c, 3)) - 1, most).to_i64()))
+        }
+    }
+    v
+}
+
+/// Whether the byte or 32-bit value of a column.
+priv fn is_byte(c: u64) -> bool { c == KIND || c == COUNTRY }
+
+priv fn columns_in(nodes: [Node], i: u64, mut out: Vec<u64>) {
+    let x = nodes[i]
+    match x.op {
+        .Const => (),
+        .Col => { if !out.contains(i) { out.push(i) } }
+        _ => { columns_in(nodes, x.a, mut out); columns_in(nodes, x.b, mut out); if x.op is .If { columns_in(nodes, x.c, mut out) } }
+    }
+}
+
+/// Splits `a OR b`.
+priv fn alternatives(nodes: [Node], i: u64, mut out: Vec<u64>) {
+    if nodes[i].op is .Or { alternatives(nodes, nodes[i].a, mut out); alternatives(nodes, nodes[i].b, mut out) } else { out.push(i) }
+}
+
+priv fn check_of(nodes: [Node], f: u64, mut vm: Vm) -> Check {
+    let x = nodes[f]
+    let cols = Vec.new<u64>()
+    columns_in(nodes, f, mut cols)
+    if cols.len() != 1 {
+        if !(x.op is .Or) { return .General }
+        let each = Vec.new<u64>()
+        alternatives(nodes, f, mut each)
+        // Put alternatives on the same column together, so that one table can answer them.
+        let of = Vec.new<(u64, Check)>()
+        for i in each {
+            let c = check_of(nodes, i, mut vm)
+            if c is .General | .Time { .. } | .Any { .. } { return .General }
+            of.push((i, c))
+        }
+        return .Any { of }
+    }
+    let col = nodes[cols[0]].k
+    let compares = x.op is .Eq | .Ne | .Lt | .Le
+    if compares && nodes[x.a].op is .Col | .Const && nodes[x.b].op is .Col | .Const {
+        let flipped = nodes[x.a].op is .Const
+        let c = node_range(nodes[if flipped { x.a } else { x.b }], [], [])
+        // Block ranges have settled every comparison with a negative number already.
+        if c.known && c.lo >= 0 && !(nodes[x.a].ty is .F) {
+            let k = c.lo.to_u64()
+            let most: u64 = if col == TS { std.u64.MAX } else { std.u32.MAX.to_u64() }
+            let (lo, hi) = match x.op {
+                .Lt => if flipped { (k + 1, most) } else { (0u64, if k == 0 { 0u64 } else { k - 1 }) },
+                .Le => if flipped { (k, most) } else { (0u64, k) },
+                _ => (k, k),
+            }
+            let not = x.op is .Ne
+            if col == TS { if !not { return .Time { lo, hi } } }
+            else if !is_byte(col) && lo <= most { return .Wide { col, lo: lo.to_u32(), span: (std.num.min(hi, most) - lo).to_u32(), not } }
+        }
+    }
+    if !is_byte(col) { return .General }
+    vm.next()
+    for i in 0..256u64 { vm.regs[cols[0]][i] = i }
+    vm.loaded(cols[0])
+    let r = Vec.new<Range>()
+    node_ranges(nodes, [], mut r)
+    if (try vm.run(nodes, r, f, 256)).is_err() { return .General }
+    let table = Vec.new<u8>()
+    for i in 0..256u64 { table.push(if vm.regs[f][i] != 0 { 1u8 } else { 0u8 }) }
+    let yes: u64 = 0
+    for x in table { yes = yes + x.to_u64() }
+    let only: Option<u8> = .None
+    for i in 0..256u64 { if (yes == 1 && table[i] == 1) || (yes == 255 && table[i] == 0) { only = .Some(i.to_u8()) } }
+    .Byte { col, table, only, not: yes == 255 }
+}
+
+priv fn width_of(r: Range) -> u64 { if r.known { (r.hi - r.lo).to_u64() + 1 } else { 0 } }
+priv fn join(a: Option<Range>, b: Range) -> Option<Range> {
+    if a is .Some(x) { .Some(if x.known && b.known { range_of(std.num.min(x.lo, b.lo), std.num.max(x.hi, b.hi)) } else { ANY }) } else { .Some(b) }
+}
+
+priv fn prepare(t: Table, move plan: Plan) -> Exec fails { SqlError } {
+    let p = move plan
+    // Min and max work on order-preserving values.
+    for i in 0..p.aggs.len() { if p.aggs[i].kind is .Min | .Max { let a = p.aggs[i]; p.aggs[i] = AggCall { arg: sort_key(mut p.row, a.arg, false), ..a } } }
+    let track = Vec.new<u64>()
+    for k in p.keys { track.push(k) }
+    for a in p.aggs { track.push(a.arg) }
+    let seen = Vec.filled<Option<Range>>(track.len(), .None)
+    let live = Vec.new<(u64, u64)>()
+    let rows: u64 = 0
+    let r = Vec.new<Range>()
+    for b in 0..blocks(t) {
+        node_ranges(p.row, column_ranges(t, b), mut r)
+        let skip = false
+        for f in p.filters { if r[f].no() { skip = true } }
+        if skip { continue }
+        rows = rows + block_rows(t, b)
+        for i in 0..track.len() { seen[i] = join(seen[i], r[track[i]]) }
+        // With a limit, start where the first sort key can be best, so that later blocks can be skipped.
+        let first: u64 = if !p.grouped && p.order.len() > 0 { best_key(p.row, r, p.order[0].0) } else { 0 }
+        live.push((first, b))
+    }
+    live.sort()
+    let order = Vec.new<u64>()
+    for (_, b) in live { order.push(b) }
+
+    let keys = Vec.new<Key>()
+    let groups: u64 = 1
+    for i in 0..p.keys.len() {
+        let x = seen[i] ?? range_of(0, 0)
+        let width = width_of(x)
+        if width == 0 {
+            if p.keys.len() > 1 { fail SqlError { what: "a GROUP BY value is too large to combine with others" } }
+        } else if groups.to_f64() * width.to_f64() > 4.0e18 { fail SqlError { what: "the GROUP BY values are too large to combine" } }
+        keys.push(Key { node: p.keys[i], lo: x.lo, width, mult: groups })
+        groups = groups * width
+    }
+    let steps = Vec.new<Step>()
+    let args = Vec.new<u64>()
+    let from = Vec.new<u64>()
+    let sides = Vec.new<Side>()
+    let small = true
+    for i in 0..p.aggs.len() {
+        let a = p.aggs[i]
+        let x = seen[p.keys.len() + i] ?? range_of(0, 0)
+        if a.kind is .Uniq | .Quantile {
+            let at = sides.len()
+            for j in 0..sides.len() { if sides[j].arg == a.arg { at = j } }
+            if at == sides.len() {
+                let distinct = true
+                for b in p.aggs { if b.arg == a.arg && b.kind is .Quantile { distinct = false } }
+                let width = width_of(x)
+                let full = groups == 1 && width == 0
+                if !full && (groups == 0 || width == 0 || groups.to_f64() * width.to_f64() > 4.0e18) { fail SqlError { what: "the values are too large to combine with the groups" } }
+                sides.push(Side { arg: a.arg, lo: x.lo, width, layout: Layout.of(groups * width, [], [], rows, false, distinct) })
+            }
+            from.push(at)
+            continue
+        }
+        if !x.known || x.lo < 0 || x.hi >= 4294967296 { small = false }
+        from.push(steps.len())
+        steps.push(match a.kind { .SumInt => Step.Add, .SumFloat => Step.AddFloat, .Min => Step.Min, _ => Step.Max })
+        args.push(a.arg)
+    }
+    let main = Layout.of(groups, move steps, move args, rows, small, false)
+    let vm = Vm.new(p.row)
+    let checks = Vec.new<Check>()
+    for f in p.filters { checks.push(check_of(p.row, f, mut vm)) }
+    let keep = if p.limit is .Some(l) { std.num.min(l, MAX_ROWS + 1) + std.num.min(p.offset, MAX_ROWS + 1) } else { MAX_ROWS + std.num.min(p.offset, MAX_ROWS) + 1 }
+    if p.limit is .Some(_) && keep > MAX_ROWS { fail SqlError { what: "LIMIT and OFFSET can add up to ${MAX_ROWS} at most" } }
+    let any = !p.grouped && p.order.len() == 0 && p.limit is .Some(_)
+    Exec { plan: move p, checks, live: order, keys, groups, main, sides, from, keep, any }
+}
+
+/// The best (lowest) value a sort key can have in a block.
+priv fn best_key(nodes: [Node], r: [Range], k: u64) -> u64 {
+    let x = nodes[k]
+    let v = if x.op is .Up | .Down { x.a } else { k }
+    if !r[v].known { return 0 }
+    let flip: u64 = if nodes[v].ty is .I { SIGN } else { 0 }
+    if x.op is .Down { ~(r[v].hi.to_u64() ^ flip) } else { r[v].lo.to_u64() ^ flip }
+}
+
+// ---- Scanning ----
+
+priv struct Worker {
+    vm: Vm,
+    wide: Vec<u32>,
+    byte: Vec<u8>,
+    mask: Vec<u8>,
+    /// Scratch marks for alternatives.
+    one: Vec<u8>,
+    either: Vec<u8>,
+    sel: Vec<u32>,
+    /// Positions in the chunk of the rows left.
+    pos: Vec<u32>,
+    key: Vec<u64>,
+    side_key: Vec<u64>,
+    main: Vec<u64>,
+    sides: Vec<Vec<u64>>,
+    main_out: Buffers,
+    side_out: Vec<Buffers>,
+    top: Top,
+    error: Option<str>,
+}
+
+priv fn Worker.of(e: Exec) -> Worker {
+    let w = Worker {
+        vm: Vm.new(e.plan.row), wide: Vec.filled<u32>(CHUNK, 0), byte: Vec.filled<u8>(CHUNK, 0), mask: Vec.filled<u8>(CHUNK, 0), one: Vec.filled<u8>(CHUNK, 0), either: Vec.filled<u8>(CHUNK, 0), pos: Vec.filled<u32>(CHUNK + 1, 0),
+        sel: Vec.filled<u32>(CHUNK + 1, 0), key: Vec.filled<u64>(CHUNK, 0), side_key: Vec.filled<u64>(CHUNK, 0),
+        main: [], sides: [], main_out: Buffers { items: [], lens: [], room: 0 }, side_out: [], top: Top.of(e.plan, e.keep), error: .None,
+    }
+    if !e.plan.grouped { return w }
+    if e.main.mode is .Dense { w.main = dense_new(e.main) } else { w.main_out = Buffers.of(e.main) }
+    for s in e.sides {
+        let dense = s.layout.local()
+        w.sides.push(if dense { dense_new(s.layout) } else { Vec.new<u64>() })
+        w.side_out.push(if dense { Buffers { items: [], lens: [], room: 0 } } else { Buffers.of(s.layout) })
+    }
+    w
+}
+
+/// Tables shared by the workers, for the layouts that are partitioned.
+priv struct Shared { main: Vec<std.sync.Mutex<Part>>, sides: Vec<Vec<std.sync.Mutex<Part>>>, words: std.sync.Atomic<u64>, found: std.sync.Atomic<u64>, worst: std.sync.Atomic<u64> }
+
+priv fn parts_of(l: Layout) -> Vec<std.sync.Mutex<Part>> {
+    let v = Vec.new_linear<std.sync.Mutex<Part>>()
+    if !l.local() { for _ in 0..PARTS { v.push_linear(std.sync.Mutex.new(part_of(l))) } }
+    v
+}
+
+/// Turns the first `n` marks into a list of positions and returns its length.
+@inline(never) @overflow(wrap) priv fn select(m: [u8], mut sel: [u32]) -> u64 {
+    let c: u64 = 0
+    assert sel.len() > m.len()
+    for i in 0..m.len() { sel[c] = i.to_u32(); c = c + m[i].to_u64() }
+    c
+}
+
+@inline(never) @overflow(wrap) priv fn count_marks(m: [u8]) -> u64 { let c: u32 = 0; for x in m { c = c + x.to_u32() }; c.to_u64() }
+
+/// Loads column node `i` for the selected rows of chunk `k`, or for the first `n` if `sel` is empty.
+priv fn Worker.load(mut w: Worker, t: Table, b: u64, k: u64, ts: [u64], i: u64, col: u64, n: u64, some: bool) {
+    if col == TS {
+        let x = ts[k * CHUNK..]
+        if some { pick64(x, w.pos, mut w.vm.regs[i], n) } else { copy64(x, mut w.vm.regs[i], n) }
+    } else if is_byte(col) {
+        chunk8(t, b, col, k, mut w.byte)
+        if some { pick8(w.byte, w.pos, mut w.vm.regs[i], n) } else { widen8(w.byte, mut w.vm.regs[i], n) }
+    } else {
+        chunk32(t, b, col, k, mut w.wide)
+        if some { pick32(w.wide, w.pos, mut w.vm.regs[i], n) } else { widen32(w.wide, mut w.vm.regs[i], n) }
+    }
+    w.vm.loaded(i)
+}
+
+/// Columns that have to be loaded to compute `i`.
+priv fn needed(nodes: [Node], r: [Range], i: u64, mut out: Vec<u64>) {
+    let x = nodes[i]
+    if x.op is .Const || r[i].one() || out.contains(i) { return }
+    if x.op is .Col { out.push(i); return }
+    needed(nodes, r, x.a, mut out)
+    needed(nodes, r, x.b, mut out)
+    if x.op is .If { needed(nodes, r, x.c, mut out) }
+}
+
+priv fn Worker.block(mut w: Worker, e: Exec, t: Table, b: u64, sh: Shared) fails { SqlError } {
+    let nodes: [Node] = e.plan.row.view_of()
+    let cols = column_ranges(t, b)
+    let r = Vec.new<Range>()
+    node_ranges(nodes, cols, mut r)
+    if e.plan.order.len() > 0 && !e.plan.grouped {
+        let worst = std.num.min(w.top.worst, sh.worst.load(std.sync.Ordering.Relaxed))
+        if best_key(nodes, r, e.plan.order[0].0) > worst { return }
+        w.top.worst = worst
+    }
+    let lo: u64 = 0
+    let hi = block_rows(t, b)
+    let ts = Vec.new<u64>()
+    let quick = Vec.new<u64>()
+    let slow = Vec.new<u64>()
+    for i in 0..e.checks.len() {
+        let f = e.plan.filters[i]
+        if r[f].no() { return }
+        if r[f].yes() { continue }
+        match e.checks[i] {
+            .Time { lo: from, hi: to } => {
+                if ts.len() == 0 { ts = block_ts(t, b) }
+                lo = std.num.max(lo, lower_bound(ts, from))
+                if to < std.u64.MAX { hi = std.num.min(hi, lower_bound(ts, to + 1)) }
+            }
+            .General => slow.push(f),
+            _ => quick.push(i),
+        }
+    }
+    if lo >= hi { return }
+    // The rest runs in stages: each slow condition, for sorted output the first sort key, then the
+    // results. Each stage loads only the columns it adds, for only the rows left.
+    let top = !e.plan.grouped && e.plan.order.len() > 0
+    let stages = Vec.new<Vec<u64>>()
+    for f in slow { stages.push([f]) }
+    if top { stages.push([e.plan.order[0].0]) }
+    let early = false
+    for st in stages { for i in st { if uses(nodes, r, i, TS) { early = true } } }
+    let roots = Vec.new<u64>()
+    if e.plan.grouped { for k in e.keys { roots.push(k.node) }; for a in e.plan.aggs { roots.push(a.arg) } }
+    else { for (o, _) in e.plan.order { roots.push(o) }; for s in e.plan.select { roots.push(s) } }
+    if e.plan.grouped { for i in roots { if uses(nodes, r, i, TS) { early = true } } }
+    stages.push(roots)
+    if early && ts.len() == 0 { ts = block_ts(t, b) }
+    let needs = needs_of(nodes, r, stages)
+
+    for k in lo / CHUNK..(hi + CHUNK - 1) / CHUNK {
+        let from = std.num.max(lo, k * CHUNK) - k * CHUNK
+        let to = std.num.min(hi - k * CHUNK, CHUNK)
+        w.vm.next()
+        if early && ts[k * CHUNK + to - 1] < 1u64 << 62 {
+            // Time is sorted, so a chunk's range is known, and expressions like the hour often have one value.
+            cols[TS] = range_of(ts[k * CHUNK + from].to_i64(), ts[k * CHUNK + to - 1].to_i64())
+            node_ranges(nodes, cols, mut r)
+            needs = needs_of(nodes, r, stages)
+        }
+        let n = to - from
+        let some = quick.len() > 0 || from > 0
+        if some {
+            mark(mut w.mask, from, to)
+            for i in quick { w.check(t, b, k, r, e.checks[i], to) }
+            n = count_marks(w.mask.view_of()[0..to])
+            if n == 0 { continue }
+            if n == to { some = false } else if any_from(needs, 0) { let _ = select(w.mask.view_of()[0..to], mut w.pos) }
+        }
+        for st in 0..stages.len() {
+            for i in needs[st] { if w.vm.done[i] != w.vm.stamp {
+                if nodes[i].k == TS && ts.len() == 0 { ts = block_ts(t, b) }
+                w.load(t, b, k, ts, i, nodes[i].k, n, some)
+            } }
+            if st + 1 == stages.len() { break }
+            if st < slow.len() {
+                w.vm.run(nodes, r, slow[st], n)?
+                mark_true(w.vm.regs[slow[st]], mut w.mask, n)
+            } else {
+                if w.top.worst == std.u64.MAX { continue }
+                w.vm.run(nodes, r, stages[st][0], n)?
+                mark_up_to(w.vm.regs[stages[st][0]], w.top.worst, mut w.mask, n)
+            }
+            if !any_from(needs, st + 1) { n = count_marks(w.mask.view_of()[0..n]); if n == 0 { break }; w.vm.next(); continue }
+            let c = select(w.mask.view_of()[0..n], mut w.sel)
+            if c == n { continue }
+            n = c
+            if n == 0 { break }
+            if some { keep32(mut w.pos, w.sel, n) } else { copy32(w.sel, mut w.pos, n); some = true }
+            // Keep the loaded columns that later stages use.
+            let old = w.vm.stamp
+            w.vm.next()
+            for later in st + 1..stages.len() { for i in needs[later] { if w.vm.done[i] == old { keep64(mut w.vm.regs[i], w.sel, n); w.vm.loaded(i) } } }
+        }
+        if n == 0 { continue }
+        if e.plan.grouped { w.group(e, r, n, sh)? } else {
+            w.top.add(e.plan, nodes, r, mut w.vm, n)?
+            if e.any && sh.found.fetch_add(n, std.sync.Ordering.Relaxed) + n >= e.keep { return }
+        }
+    }
+    if !e.plan.grouped && w.top.worst < sh.worst.load(std.sync.Ordering.Relaxed) { sh.worst.store(w.top.worst, std.sync.Ordering.Relaxed) }
+}
+
+priv fn uses(nodes: [Node], r: [Range], i: u64, col: u64) -> bool {
+    let v = Vec.new<u64>()
+    needed(nodes, r, i, mut v)
+    for c in v { if nodes[c].k == col { return true } }
+    false
+}
+priv fn needs_of(nodes: [Node], r: [Range], stages: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let out = Vec.new<Vec<u64>>()
+    for st in stages { let v = Vec.new<u64>(); for i in st { needed(nodes, r, i, mut v) }; out.push(move v) }
+    out
+}
+priv fn any_from(needs: Vec<Vec<u64>>, st: u64) -> bool { for i in st..needs.len() { if needs[i].len() > 0 { return true } }; false }
+
+/// Clears the marks of rows that fail a quick condition.
+priv fn Worker.check(mut w: Worker, t: Table, b: u64, k: u64, r: [Range], c: Check, to: u64) {
+    match c {
+        .Wide { col, lo: a, span, not } => { chunk32(t, b, col, k, mut w.wide); mark_range(w.wide, a, span, not, mut w.mask, to) }
+        .Byte { col, table, only, not } => { chunk8(t, b, col, k, mut w.byte); if only is .Some(x) { mark_equal(w.byte, x, not, mut w.mask, to) } else { mark_table(w.byte, table, mut w.mask, to) } }
+        .Any { of } => {
+            for i in 0..to { w.either[i] = 0 }
+            for (node, c) in of {
+                // What the block's ranges rule out has no usable form as a check.
+                if r[node].no() { continue }
+                for i in 0..to { w.one[i] = 1 }
+                match c {
+                    .Wide { col, lo: a, span, not } => { chunk32(t, b, col, k, mut w.wide); mark_range(w.wide, a, span, not, mut w.one, to) }
+                    .Byte { col, table, only, not } => { chunk8(t, b, col, k, mut w.byte); if only is .Some(x) { mark_equal(w.byte, x, not, mut w.one, to) } else { mark_table(w.byte, table, mut w.one, to) } }
+                    _ => (),
+                }
+                or_marks(w.one, mut w.either, to)
+            }
+            and_marks(w.either, mut w.mask, to)
+        }
+        _ => (),
+    }
+}
+
+/// Adds the chunk's `n` rows to the aggregation tables.
+@overflow(wrap) priv fn Worker.group(mut w: Worker, e: Exec, r: [Range], n: u64, sh: Shared) fails { SqlError } {
+    let nodes: [Node] = e.plan.row.view_of()
+    // Keys with one value here make up a base; the others vary by row.
+    let base: u64 = 0
+    let vary = false
+    for k in e.keys {
+        if k.width > 0 && r[k.node].one() { base = base + (r[k.node].lo - k.lo).to_u64() * k.mult; continue }
+        w.vm.run(nodes, r, k.node, n)?
+        let sub = if k.width == 0 { 0u64 } else { k.lo.to_u64() }
+        if vary { scale_add(w.vm.regs[k.node], sub, k.mult, mut w.key, n) } else { scale(w.vm.regs[k.node], sub, k.mult, 0, mut w.key, n) }
+        vary = true
+    }
+    if vary && base != 0 { for i in 0..n { w.key[i] = w.key[i] + base } }
+    for a in e.main.args { w.vm.run(nodes, r, a, n)? }
+    if e.main.mode is .Dense {
+        if vary { dense_add(e.main, mut w.main, w.key.view_of()[0..n], w.vm.regs) } else { dense_add_one(e.main, mut w.main, base, w.vm.regs, n) }
+    }
+    if !vary && (!(e.main.mode is .Dense) || e.sides.len() > 0) { fill64(mut w.key, base) }
+    if !(e.main.mode is .Dense) { w.main_out.add(e.main, sh.main, w.key.view_of()[0..n], w.vm.regs, sh.words) }
+    for s in 0..e.sides.len() {
+        let side: view Side = e.sides[s]
+        w.vm.run(nodes, r, side.arg, n)?
+        let sub = if side.width == 0 { 0u64 } else { side.lo.to_u64() }
+        if vary { scale(w.key, 0, side.width, 0, mut w.side_key, n); scale_add(w.vm.regs[side.arg], sub, 1, mut w.side_key, n) }
+        else { scale(w.vm.regs[side.arg], sub, 1, base * side.width, mut w.side_key, n) }
+        if side.layout.local() { dense_add(side.layout, mut w.sides[s], w.side_key.view_of()[0..n], w.vm.regs) } else { w.side_out[s].add(side.layout, sh.sides[s], w.side_key.view_of()[0..n], w.vm.regs, sh.words) }
+    }
+}
+
+// ---- Results ----
+
+/// Values per group from a side table: by group number, or in a map if `main` is hashed.
+priv struct SideValues { dense: Vec<u64>, map: Map<u64, u64> }
+
+priv fn SideValues.put(mut v: SideValues, g: u64, x: u64) { if v.dense.len() > 0 { v.dense[g] = v.dense[g] + x } else { v.map.insert(g, (v.map.lookup(g) ?? 0) + x) } }
+
+priv fn rank(p: f64, n: u64) -> u64 { if p < 1.0 { (p * n.to_f64()).to_u64() } else { n - 1 } }
+
+priv fn side_values(e: Exec, a: AggCall, s: Side, c: Counts) -> SideValues needs { std.tasks.Tasks } {
+    let out = SideValues { dense: if e.main.mode is .Hash { Vec.new<u64>() } else { Vec.filled<u64>(e.groups, 0) }, map: Map.new<u64, u64>() }
+    let width = s.width
+    let quantile = a.kind is .Quantile
+    if !(s.layout.mode is .Hash) {
+        let runs = c.runs(width, !quantile)
+        if !quantile { for r in runs { out.put(r.group, r.n) }; return out }
+        // Find the run with the wanted row of each group, then the row's value in it.
+        let wanted = Vec.new<(Run, u64)>()
+        let i: u64 = 0
+        while i < runs.len() {
+            let j = i
+            let n: u64 = 0
+            while j < runs.len() && runs[j].group == runs[i].group { n = n + runs[j].n; j = j + 1 }
+            let left = rank(a.p, n)
+            while runs[i].n <= left { left = left - runs[i].n; i = i + 1 }
+            wanted.push((runs[i], left))
+            i = j
+        }
+        let found = std.tasks.par_map_dynamic(numbers(wanted.len() / 256 + 1), 1, { q =>
+            let v = Vec.new<u64>()
+            for i in q * 256..std.num.min((q + 1) * 256, wanted.len()) { let (r, left) = wanted[i]; v.push(c.find(r, left)) }
+            v
+        })
+        for v in found { for k in v { out.put(k / width, (s.lo + (k % width).to_i64()).to_u64()) } }
+        return out
+    }
+    // Values used as they are sort in signed order once the sign bit is flipped.
+    let flip: u64 = if width == 0 && e.plan.row[s.arg].ty is .I { SIGN } else { 0 }
+    // Sorted lists of (group and value, count) per partition.
+    let found = std.tasks.par_map_dynamic(numbers(PARTS), 1, { p =>
+        let v = Vec.new<(u64, u64)>()
+        for (key, at) in used_slots(s.layout, c.parts[p], p) { v.push((key ^ flip, c.parts[p].slots[at])) }
+        if width > 0 { v.sort() }
+        if quantile { return v }
+        // Each partition holds different values, so their counts add up.
+        let n = Vec.new<(u64, u64)>()
+        for (key, _) in v {
+            let g = if width == 0 { 0u64 } else { key / width }
+            let last = n.len()
+            if last > 0 && n[last - 1].0 == g { n[last - 1] = (g, n[last - 1].1 + 1) } else { n.push((g, 1u64)) }
+        }
+        n
+    })
+    if !quantile { for v in found { for (g, n) in v { out.put(g, n) } }; return out }
+    let all = Vec.new<(u64, u64)>()
+    for v in found { for x in v { all.push(x) } }
+    all.sort()
+    let i: u64 = 0
+    while i < all.len() {
+        let g = if width == 0 { 0u64 } else { all[i].0 / width }
+        let j = i
+        let n: u64 = 0
+        while j < all.len() && (width == 0 || all[j].0 / width == g) { n = n + all[j].1; j = j + 1 }
+        let left = rank(a.p, n)
+        while all[i].1 <= left { left = left - all[i].1; i = i + 1 }
+        out.put(g, if width == 0 { all[i].0 ^ flip } else { (s.lo + (all[i].0 % width).to_i64()).to_u64() })
+        i = j
+    }
+    out
+}
+
+pub fn numbers(n: u64) -> Vec<u64> { let v = Vec.new<u64>(); for i in 0..n { v.push(i) }; v }
+
+/// Turns finished groups into output rows, a chunk at a time.
+priv struct Finish { vm: Vm, ranges: Vec<Range>, group: Vec<u64>, slots: Vec<u64>, top: Top }
+
+priv fn Finish.of(e: Exec) -> Finish {
+    let r = Vec.new<Range>()
+    node_ranges(e.plan.out, [], mut r)
+    Finish { vm: Vm.new(e.plan.out), ranges: r, group: [], slots: [], top: Top.of(e.plan, e.keep) }
+}
+
+/// Adds a group from `d[at..]`: its count, then from `d[first..]` its states.
+priv fn Finish.add(mut f: Finish, e: Exec, sides: [SideValues], g: u64, d: [u64], at: u64, first: u64) fails { SqlError } {
+    f.group.push(g)
+    f.slots.push(d[at])
+    for j in 0..e.main.steps.len() { f.slots.push(d[at + first + j]) }
+    if f.group.len() == CHUNK { f.flush(e, sides)? }
+}
+
+@overflow(wrap) priv fn Finish.flush(mut f: Finish, e: Exec, sides: [SideValues]) fails { SqlError } {
+    let n = f.group.len()
+    if n == 0 { return }
+    let p: view Plan = e.plan
+    let w = e.main.steps.len() + 1
+    f.vm.next()
+    let cols = Vec.new<u64>()
+    for i in 0..p.out.len() { if p.out[i].op is .Col {
+        let c = p.out[i].k
+        cols.push(i)
+        if c < p.keys.len() {
+            let k = e.keys[c]
+            for j in 0..n { f.vm.regs[i][j] = if k.width == 0 { f.group[j] } else { f.group[j] / k.mult % k.width + k.lo.to_u64() } }
+        } else if c == p.keys.len() { for j in 0..n { f.vm.regs[i][j] = f.slots[j * w] } } else {
+            let a = c - p.keys.len() - 1
+            let at = e.from[a]
+            match p.aggs[a].kind {
+                .Uniq | .Quantile => { for j in 0..n { f.vm.regs[i][j] = if !(e.main.mode is .Hash) { sides[a].dense[f.group[j]] } else { sides[a].map.lookup(f.group[j]) ?? 0 } } }
+                .Min | .Max => { for j in 0..n { f.vm.regs[i][j] = if f.slots[j * w] == 0 { 0u64 } else { undo_up(f.slots[j * w + 1 + at], p.out[i].ty) } } }
+                _ => { for j in 0..n { f.vm.regs[i][j] = f.slots[j * w + 1 + at] } }
+            }
+        }
+        f.vm.loaded(i)
+    } }
+    if p.having is .Some(h) {
+        f.vm.run(p.out, f.ranges, h, n)?
+        let pass = Vec.new<u64>()
+        for j in 0..n { if f.vm.regs[h][j] != 0 { pass.push(j) } }
+        f.vm.next()
+        for i in cols { for j in 0..pass.len() { f.vm.regs[i][j] = f.vm.regs[i][pass[j]] }; f.vm.loaded(i) }
+        n = pass.len()
+    }
+    if n > 0 { f.top.add(p, p.out, f.ranges, mut f.vm, n)? }
+    f.group.clear()
+    f.slots.clear()
+}
+
+priv fn drop_partitions(move v: Vec<std.sync.Mutex<Part>>) {
+    Vec.drain_with(move v) { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
+}
+
+/// Runs `sql` and returns its result as tab-separated lines, like ClickHouse.
+pub fn run_sql(t: Table, sql: str) -> str needs { std.tasks.Tasks } fails { SqlError } {
+    let e = prepare(t, plan_sql(sql)?)?
+    let sides = Vec.new_linear<Vec<std.sync.Mutex<Part>>>()
+    for s in e.sides { sides.push_linear(parts_of(s.layout)) }
+    let sh = Shared { main: parts_of(e.main), sides: move sides, words: std.sync.Atomic.new<u64>(0), found: std.sync.Atomic.new<u64>(0), worst: std.sync.Atomic.new<u64>(std.u64.MAX) }
+    let r = try collect(e, t, sh)
+    let Shared { main, sides: old, words: _, found: _, worst: _ } = move sh
+    drop_partitions(move main)
+    Vec.drain_with(move old) { move v => drop_partitions(move v) }
+    print_rows(e, r?)?
+}
+
+priv fn collect(e: Exec, t: Table, sh: Shared) -> Vec<Top> needs { std.tasks.Tasks } fails { SqlError } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let work = std.tasks.par_map(workers(), { _w =>
+        let w = Worker.of(e)
+        let i = claim(next)
+        while i < e.live.len() && w.error is .None {
+            if e.any && sh.found.load(std.sync.Ordering.Relaxed) >= e.keep { break }
+            try { w.block(e, t, e.live[i], sh)? } catch { SqlError { what } => { w.error = .Some(what) } }
+            i = claim(next)
+        }
+        if e.plan.grouped && !(e.main.mode is .Dense) { w.main_out.finish(e.main, sh.main, sh.words) }
+        for s in 0..w.side_out.len() { if !e.sides[s].layout.local() { w.side_out[s].finish(e.sides[s].layout, sh.sides[s], sh.words) } }
+        w
+    })
+    for w in work { if w.error is .Some(what) { fail SqlError { what: what.clone() } } }
+    if sh.words.load(std.sync.Ordering.Relaxed) > MAX_WORDS { fail SqlError { what: "too many groups or distinct values for memory" } }
+    if !e.plan.grouped { let v = Vec.new<Top>(); for w in work { v.push(w.top.clone()) }; return v }
+
+    let counts = Vec.new<Counts>()
+    for s in 0..e.sides.len() {
+        let l: view Layout = e.sides[s].layout
+        let c = Counts { layout: l.to_owned(), local: [], parts: [] }
+        if l.local() { let v = Vec.new<[u64]>(); for w in work { v.push(w.sides[s].view_of()) }; c.local = dense_merge(l, v) }
+        // Nothing writes to the partitions any more, so take them out of their locks.
+        else { for p in 0..PARTS { c.parts.push(sh.sides[s][p].with { mut m => std.mem.replace(mut m, Part { slots: [], used: 0, bits: 0, full: false }) }) } }
+        counts.push(move c)
+    }
+    let values = Vec.new<SideValues>()
+    for a in 0..e.plan.aggs.len() {
+        if !(e.plan.aggs[a].kind is .Uniq | .Quantile) { values.push(SideValues { dense: [], map: Map.new<u64, u64>() }); continue }
+        let s = e.from[a]
+        values.push(side_values(e, e.plan.aggs[a], e.sides[s], counts[s]))
+    }
+    if e.main.mode is .Dense {
+        let v = Vec.new<[u64]>()
+        for w in work { v.push(w.main.view_of()) }
+        let d = dense_merge(e.main, v)
+        let f = Finish.of(e)
+        let w = e.main.steps.len() + 1
+        // Without GROUP BY there is one group even if it has no rows.
+        for g in 0..e.main.range { if d[g * w] != 0 || e.keys.len() == 0 { f.add(e, values, g, d, g * w, 1)? } }
+        f.flush(e, values)?
+        return [f.top]
+    }
+    let done = std.tasks.par_map_dynamic(numbers(PARTS), 1, { p => sh.main[p].with { mut m =>
+        let f = Finish.of(e)
+        f.top.worst = sh.worst.load(std.sync.Ordering.Relaxed)
+        let error: Option<str> = .None
+        for (g, at) in used_slots(e.main, m, p) {
+            try { f.add(e, values, g, m.slots, at, first_state(e.main))? } catch { SqlError { what } => { error = .Some(what); break } }
+        }
+        try { f.flush(e, values)? } catch { SqlError { what } => { error = .Some(what) } }
+        f.top.shrink()
+        if f.top.worst < sh.worst.load(std.sync.Ordering.Relaxed) { sh.worst.store(f.top.worst, std.sync.Ordering.Relaxed) }
+        (f.top, error)
+    } })
+    let v = Vec.new<Top>()
+    for (top, error) in done { if error is .Some(what) { fail SqlError { what: what.clone() } }; v.push(top.clone()) }
+    v
+}
+
+priv fn print_rows(e: Exec, tops: Vec<Top>) -> str fails { SqlError } {
+    let p: view Plan = e.plan
+    let all = Top.of(p, e.keep)
+    for t in tops { for x in t.rows { all.rows.push(x) }; if all.count() > 4 * MAX_ROWS { all.shrink() } }
+    let idx = all.order()
+    let n = std.num.min(idx.len(), e.keep)
+    if n > std.num.min(p.offset, MAX_ROWS) + MAX_ROWS { fail SqlError { what: "more than ${MAX_ROWS} rows; add a LIMIT" } }
+    let o = ""
+    for i in std.num.min(p.offset, n)..n {
+        for j in 0..p.select.len() {
+            if j > 0 { o.push("\t") }
+            let x = all.rows[idx[i] * all.w + all.sorted + j]
+            match p.out[p.select[j]].ty { .U => o.push("${x}"), .I => o.push("${x.to_i64()}"), .F => o.push(show_float(std.f64.from_bits(x))) }
+        }
+        o.push("\n")
+    }
+    o
+}
+
+priv fn show_float(x: f64) -> str { if x != x { "nan" } else { "${x}" } }

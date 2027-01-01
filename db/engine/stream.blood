@@ -1,0 +1,103 @@
+namespace engine
+
+// The one primitive behind every user-level analysis: the events of each user, in time order.
+//
+// Workers decode blocks in parallel and scatter rows into partitions by user, each worker into its
+// own lists, so nothing is locked. Then the partitions are sorted in parallel. A user is wholly in
+// one partition, so an analysis can work on partitions independently and add up the results.
+//
+// An event is a triple that sorts by (user, time): the user, `ts << 16 | kind << 8 | country`, and
+// `price << 32 | dur`. Events with the same user and timestamp are ordered by kind, so answers don't
+// depend on the order in which rows arrived.
+
+pub const STREAMS: u64 = 64
+
+@inline(always) pub fn ev_ts(e: (u64, u64, u64)) -> u64 { e.1 >> 16 }
+@inline(always) pub fn ev_kind(e: (u64, u64, u64)) -> u64 { (e.1 >> 8) & 255 }
+@inline(always) pub fn ev_country(e: (u64, u64, u64)) -> u64 { e.1 & 255 }
+@inline(always) pub fn ev_price(e: (u64, u64, u64)) -> u64 { e.2 >> 32 }
+@inline(always) pub fn ev_dur(e: (u64, u64, u64)) -> u64 { e.2 & 0xffffffff }
+
+pub fn ev(user: u64, ts: u64, kind: u64, country: u64, price: u64, dur: u64) -> (u64, u64, u64) {
+    (user, (ts << 16) | (kind << 8) | country, (price << 32) | dur)
+}
+
+/// Which rows to read. `to` is exclusive. `kinds` has 256 entries; `country` above 255 means any.
+pub struct Scan { from: u64, to: u64, kinds: Vec<bool>, country: u64 }
+
+pub fn Scan.all() -> Scan { Scan { from: 0, to: std.u64.MAX, kinds: Vec.filled<bool>(256, true), country: 256 } }
+
+priv fn empty_parts() -> Vec<Vec<(u64, u64, u64)>> {
+    let v = Vec.new<Vec<(u64, u64, u64)>>()
+    for _ in 0..STREAMS { v.push(Vec.new<(u64, u64, u64)>()) }
+    v
+}
+
+pub fn stream_ids() -> Vec<u64> {
+    let v = Vec.new<u64>()
+    for i in 0..STREAMS { v.push(i) }
+    v
+}
+
+/// The time just after the newest row: what "now" means for a lookback like `last=7d`.
+pub fn data_end(t: Table) -> u64 {
+    let end: u64 = 0
+    for b in 0..blocks(t) { end = std.num.max(end, zone(t, b, 1) + 1) }
+    end
+}
+
+/// The matching rows, partitioned by user and sorted.
+pub fn streams(t: Table, s: Scan) -> Vec<Vec<(u64, u64, u64)>> needs { std.tasks.Tasks } {
+    let workers = Vec.new<u64>()
+    for i in 0..std.num.max(1, std.tasks.Tasks.width()) { workers.push(i) }
+    let next = std.sync.Atomic.new<u64>(0)
+    let nb = blocks(t)
+    let local = std.tasks.par_map(workers, { _w =>
+        let out = empty_parts()
+        let user = Vec.filled<u32>(CHUNK, 0)
+        let dur = Vec.filled<u32>(CHUNK, 0)
+        let price = Vec.filled<u32>(CHUNK, 0)
+        let kind = Vec.filled<u8>(CHUNK, 0)
+        let country = Vec.filled<u8>(CHUNK, 0)
+        let b = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        while b < nb {
+            if zone(t, b, 1) >= s.from && zone(t, b, 0) < s.to {
+                let n = block_rows(t, b)
+                let ts = block_ts(t, b)
+                let k: u64 = 0
+                while k * CHUNK < n {
+                    chunk32(t, b, USER, k, mut user)
+                    chunk32(t, b, DUR, k, mut dur)
+                    chunk32(t, b, PRICE, k, mut price)
+                    chunk8(t, b, KIND, k, mut kind)
+                    chunk8(t, b, COUNTRY, k, mut country)
+                    for i in 0..std.num.min(CHUNK, n - k * CHUNK) {
+                        let at = ts[k * CHUNK + i]
+                        let what = kind[i].to_u64()
+                        let place = country[i].to_u64()
+                        if at >= s.from && at < s.to && s.kinds[what] && (s.country > 255 || s.country == place) {
+                            let u = user[i].to_u64()
+                            out[mix64(u) % STREAMS].push(ev(u, at, what, place, price[i].to_u64(), dur[i].to_u64()))
+                        }
+                    }
+                    k = k + 1
+                }
+            }
+            b = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        }
+        out
+    })
+    std.tasks.par_map_dynamic(stream_ids(), 1, { p =>
+        let all = Vec.new<(u64, u64, u64)>()
+        for w in 0..local.len() { for e in local[w][p] { all.push(e) } }
+        all.sort()
+        all
+    })
+}
+
+/// Where the run of events of the user at `at` ends.
+@inline(always) pub fn run_end(part: [(u64, u64, u64)], at: u64) -> u64 {
+    let j = at + 1
+    while j < part.len() && part[j].0 == part[at].0 { j = j + 1 }
+    j
+}

@@ -1,0 +1,374 @@
+namespace engine
+
+/// Workers claim blocks from a shared counter until none are left.
+@inline(always) priv fn claim(next: std.sync.Atomic<u64>) -> u64 { next.fetch_add(1, std.sync.Ordering.Relaxed) }
+
+priv fn workers() -> Vec<u64> needs { std.tasks.Tasks } {
+    let ids = Vec.new<u64>()
+    for i in 0..std.num.max(1, std.tasks.Tasks.width()) { ids.push(i) }
+    ids
+}
+
+/// A worker's decode buffers, one chunk each.
+priv struct Bufs { a: Vec<u32>, b: Vec<u32>, k: Vec<u8> }
+priv fn Bufs.new() -> Bufs { Bufs { a: Vec.filled<u32>(CHUNK, 0), b: Vec.filled<u32>(CHUNK, 0), k: Vec.filled<u8>(CHUNK, 0) } }
+
+@inline(always) priv fn chunks_in(n: u64) -> u64 { (n + CHUNK - 1) / CHUNK }
+@inline(always) priv fn chunk_rows(n: u64, k: u64) -> u64 { std.num.min(CHUNK, n - k * CHUNK) }
+
+@derive(Copy) pub struct Agg { count: u64, sum: u64 }
+
+// The kernels below use wrapping arithmetic so that they vectorize. They cannot wrap: each call
+// adds at most 4,096 u32 values into a u64.
+
+@overflow(wrap) priv fn count_gt(d: [u32], x: u32) -> u64 {
+    let c: u32 = 0
+    for i in 0..d.len() { c = c + (if d[i] > x { 1u32 } else { 0u32 }) }
+    c.to_u64()
+}
+
+@overflow(wrap) priv fn sum_where(k: [u8], p: [u32], want: u8) -> Agg {
+    let s: u64 = 0
+    let c: u64 = 0
+    let n = p.len()
+    let ks = k[0..n]
+    for i in 0..n {
+        let hit = if ks[i] == want { 1u64 } else { 0u64 }
+        s = s + p[i].to_u64() * hit
+        c = c + hit
+    }
+    Agg { count: c, sum: s }
+}
+
+@overflow(wrap) priv fn sum_all(p: [u32]) -> u64 {
+    let s: u64 = 0
+    for i in 0..p.len() { s = s + p[i].to_u64() }
+    s
+}
+
+// ---- Q1: count where dur > x ----
+
+pub fn q1(t: Table, x: u32) -> u64 needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let nb = blocks(t)
+    let parts = std.tasks.par_map(workers(), { _w =>
+        let c: u64 = 0
+        let f = Bufs.new()
+        let b = claim(next)
+        while b < nb {
+            let n = block_rows(t, b)
+            if zone(t, b, 2) > x.to_u64() { c = c + n } else if zone(t, b, 3) > x.to_u64() {
+                for k in 0..chunks_in(n) {
+                    chunk32(t, b, DUR, k, mut f.a)
+                    c = c + count_gt(f.a.view_of()[0..chunk_rows(n, k)], x)
+                }
+            }
+            b = claim(next)
+        }
+        c
+    })
+    let c: u64 = 0
+    for p in parts { c = c + p }
+    c
+}
+
+// ---- Q2: sum(price) where kind = k; Q4: the same with ts in [from, to) ----
+
+/// First index with `d[i] >= x`; `d` is sorted.
+priv fn lower_bound(d: [u64], x: u64) -> u64 {
+    let a: u64 = 0
+    let b = d.len()
+    while a < b {
+        let m = a + (b - a) / 2
+        if d[m] < x { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+pub fn q2(t: Table, want: u8) -> Agg needs { std.tasks.Tasks } { q4(t, 0, std.u64.MAX, want) }
+
+pub fn q4(t: Table, from: u64, to: u64, want: u8) -> Agg needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let nb = blocks(t)
+    let parts = std.tasks.par_map(workers(), { _w =>
+        let a = Agg { count: 0, sum: 0 }
+        let f = Bufs.new()
+        let b = claim(next)
+        while b < nb {
+            if zone(t, b, 1) >= from && zone(t, b, 0) < to {
+                let lo: u64 = 0
+                let hi = block_rows(t, b)
+                if zone(t, b, 0) < from || zone(t, b, 1) >= to {
+                    let ts = block_ts(t, b)
+                    lo = lower_bound(ts, from)
+                    hi = lower_bound(ts, to)
+                }
+                for k in lo / CHUNK..chunks_in(hi) {
+                    chunk8(t, b, KIND, k, mut f.k)
+                    chunk32(t, b, PRICE, k, mut f.a)
+                    let i = std.num.max(lo, k * CHUNK) - k * CHUNK
+                    let j = chunk_rows(hi, k)
+                    if i < j {
+                        let r = sum_where(f.k.view_of()[i..j], f.a.view_of()[i..j], want)
+                        a = Agg { count: a.count + r.count, sum: a.sum + r.sum }
+                    }
+                }
+            }
+            b = claim(next)
+        }
+        a
+    })
+    let a = Agg { count: 0, sum: 0 }
+    for p in parts { a = Agg { count: a.count + p.count, sum: a.sum + p.sum } }
+    a
+}
+
+// ---- Q3: count, sum(price), max(dur) group by country ----
+
+@derive(Copy) pub struct Group { count: u64, sum: u64, max: u64 }
+
+@overflow(wrap) priv fn group_chunk(mut g: [Group], k: [u8], p: [u32], d: [u32], n: u64) {
+    for i in 0..n {
+        let j = k[i].to_u64()
+        let o = g[j]
+        let v = d[i].to_u64()
+        g[j] = Group { count: o.count + 1, sum: o.sum + p[i].to_u64(), max: if v > o.max { v } else { o.max } }
+    }
+}
+
+priv fn merge_groups(parts: Vec<Vec<Group>>, n: u64) -> Vec<Group> {
+    let out = Vec.filled<Group>(n, Group { count: 0, sum: 0, max: 0 })
+    for p in parts { for i in 0..n {
+        let o = out[i]
+        out[i] = Group { count: o.count + p[i].count, sum: o.sum + p[i].sum, max: std.num.max(o.max, p[i].max) }
+    } }
+    out
+}
+
+pub fn q3(t: Table) -> Vec<Group> needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let nb = blocks(t)
+    let parts = std.tasks.par_map(workers(), { _w =>
+        let g = Vec.filled<Group>(256, Group { count: 0, sum: 0, max: 0 })
+        let f = Bufs.new()
+        let b = claim(next)
+        while b < nb {
+            let n = block_rows(t, b)
+            for k in 0..chunks_in(n) {
+                chunk8(t, b, COUNTRY, k, mut f.k)
+                chunk32(t, b, PRICE, k, mut f.a)
+                chunk32(t, b, DUR, k, mut f.b)
+                group_chunk(mut g, f.k, f.a, f.b, chunk_rows(n, k))
+            }
+            b = claim(next)
+        }
+        g
+    })
+    merge_groups(parts, 256)
+}
+
+// ---- Q8: count, sum(price) per hour ----
+
+/// Returns the first hour and one group per hour from there. Hours without rows have count 0.
+pub fn q8(t: Table) -> (u64, Vec<Group>) needs { std.tasks.Tasks } {
+    let nb = blocks(t)
+    if nb == 0 { return (0, []) }
+    // Late events can make blocks overlap in time, so look at every block's range.
+    let h0: u64 = std.u64.MAX
+    let h1: u64 = 0
+    for b in 0..nb { h0 = std.num.min(h0, zone(t, b, 0) / 3600000); h1 = std.num.max(h1, zone(t, b, 1) / 3600000) }
+    let n = h1 - h0 + 1
+    let next = std.sync.Atomic.new<u64>(0)
+    let parts = std.tasks.par_map(workers(), { _w =>
+        let g = Vec.filled<Group>(n, Group { count: 0, sum: 0, max: 0 })
+        let f = Bufs.new()
+        let b = claim(next)
+        while b < nb {
+            let rows = block_rows(t, b)
+            let h = zone(t, b, 0) / 3600000
+            let last = zone(t, b, 1) / 3600000
+            // Sorted by ts, so timestamps are only decoded for blocks that cross an hour.
+            let ts = if h == last { Vec.new<u64>() } else { block_ts(t, b) }
+            let end = if h == last { rows } else { lower_bound(ts, (h + 1) * 3600000) }
+            for k in 0..chunks_in(rows) {
+                chunk32(t, b, PRICE, k, mut f.a)
+                let i = k * CHUNK
+                let stop = i + chunk_rows(rows, k)
+                while i < stop {
+                    while i >= end { h = h + 1; end = if h == last { rows } else { lower_bound(ts, (h + 1) * 3600000) } }
+                    let e = std.num.min(end, stop)
+                    let o = g[h - h0]
+                    g[h - h0] = Group { count: o.count + e - i, sum: o.sum + sum_all(f.a.view_of()[i - k * CHUNK..e - k * CHUNK]), max: 0 }
+                    i = e
+                }
+            }
+            b = claim(next)
+        }
+        g
+    })
+    (h0, merge_groups(parts, n))
+}
+
+// ---- Q5: top 10 users by count; Q6: exact distinct users where kind = k ----
+
+priv fn fill_parts(t: Table, want: Option<u8>, parts: Vec<std.sync.Mutex<UserMap>>) needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let nb = blocks(t)
+    std.tasks.par_for(workers(), { _w =>
+        let s = Scatter.new()
+        let f = Bufs.new()
+        let b = claim(next)
+        while b < nb {
+            let n = block_rows(t, b)
+            for k in 0..chunks_in(n) {
+                chunk32(t, b, USER, k, mut f.a)
+                if want is .Some(w) {
+                    chunk8(t, b, KIND, k, mut f.k)
+                    for i in 0..chunk_rows(n, k) { if f.k[i] == w { s.add(parts, f.a[i], 0) } }
+                } else {
+                    chunk32(t, b, PRICE, k, mut f.b)
+                    for i in 0..chunk_rows(n, k) { s.add(parts, f.a[i], f.b[i]) }
+                }
+            }
+            b = claim(next)
+        }
+        s.finish(parts)
+    })
+}
+
+priv fn part_ids() -> Vec<u64> { let v = Vec.new<u64>(); for i in 0..PARTS { v.push(i) }; v }
+
+priv fn before(a: Slot, b: Slot) -> Ordering { if a.count != b.count { b.count.cmp(a.count) } else { a.key.cmp(b.key) } }
+
+priv fn top10(m: UserMap) -> Vec<Slot> {
+    let top = Vec.new<Slot>()
+    for s in m.slots { if s.count != 0 {
+        top.push(s)
+        if top.len() >= 1024 { top.sort_by({ (a: Slot, b: Slot) -> Ordering => before(a, b) }); top.truncate(10) }
+    } }
+    top.sort_by({ (a: Slot, b: Slot) -> Ordering => before(a, b) })
+    top.truncate(10)
+    top
+}
+
+pub fn q5(t: Table) -> Vec<Slot> needs { std.tasks.Tasks } {
+    let parts = new_parts()
+    fill_parts(t, .None, parts)
+    let tops = std.tasks.par_map_dynamic(part_ids(), 1, { p => parts[p].with { mut m => top10(m) } })
+    drop_parts(move parts)
+    let all = Vec.new<Slot>()
+    for v in tops { for s in v { all.push(s) } }
+    all.sort_by({ (a: Slot, b: Slot) -> Ordering => before(a, b) })
+    all.truncate(10)
+    all
+}
+
+pub fn q6(t: Table, want: u8) -> u64 needs { std.tasks.Tasks } {
+    let parts = new_parts()
+    fill_parts(t, .Some(want), parts)
+    let n: u64 = 0
+    for p in 0..PARTS { n = n + parts[p].with { mut m => m.used } }
+    drop_parts(move parts)
+    n
+}
+
+// ---- Q7: exact p99 of dur per kind ----
+
+/// One worker-merged histogram per kind of `(dur >> shift) & 0xffff`, over rows whose dur's high
+/// half equals `high[kind]`, or over all rows if `high` is empty.
+priv fn dur_hist(t: Table, kinds: u64, shift: u32, high: Vec<u32>) -> Vec<u64> needs { std.tasks.Tasks } {
+    let nb = blocks(t)
+    let next = std.sync.Atomic.new<u64>(0)
+    let parts = std.tasks.par_map(workers(), { _w =>
+        let h = Vec.filled<u32>(kinds * 65536, 0)
+        let f = Bufs.new()
+        let b = claim(next)
+        while b < nb {
+            let n = block_rows(t, b)
+            for k in 0..chunks_in(n) {
+                chunk8(t, b, KIND, k, mut f.k)
+                chunk32(t, b, DUR, k, mut f.a)
+                hist_chunk(mut h, f.k, f.a, chunk_rows(n, k), shift, high)
+            }
+            b = claim(next)
+        }
+        h
+    })
+    let out = Vec.filled<u64>(kinds * 65536, 0)
+    for h in parts { for j in 0..out.len() { out[j] = out[j] + h[j].to_u64() } }
+    out
+}
+
+@overflow(wrap) priv fn hist_chunk(mut h: [u32], k: [u8], d: [u32], n: u64, shift: u32, high: [u32]) {
+    if high.len() == 0 {
+        for i in 0..n {
+            let j = k[i].to_u64() * 65536 + ((d[i] >> shift) & 0xffff).to_u64()
+            h[j] = h[j] + 1
+        }
+        return
+    }
+    for i in 0..n { if d[i] >> 16 == high[k[i].to_u64()] {
+        let j = k[i].to_u64() * 65536 + (d[i] & 0xffff).to_u64()
+        h[j] = h[j] + 1
+    } }
+}
+
+/// The bucket of `h` (one kind's 65,536) that holds rank `rank`, and the rank within it.
+priv fn find_rank(h: [u64], rank: u64) -> (u64, u64) {
+    let left = rank
+    let j: u64 = 0
+    while h[j] <= left { left = left - h[j]; j = j + 1 }
+    (j, left)
+}
+
+/// `(kind, p99)` for each kind present. Exact because it counts every value: in one pass if dur
+/// fits in 16 bits, otherwise by its high half first and then its low half.
+pub fn q7(t: Table) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+    let kinds: u64 = 0
+    let big = false
+    for b in 0..blocks(t) {
+        // The largest kind this block's base and bit width allow.
+        kinds = std.num.max(kinds, std.num.min(256, meta(t, b, KIND, 1) + (1u64 << meta(t, b, KIND, 3))))
+        if zone(t, b, 3) >= 65536 { big = true }
+    }
+    let first = dur_hist(t, kinds, if big { 16u32 } else { 0u32 }, [])
+    let found = Vec.new<(u64, u64, u64)>()
+    let high = Vec.filled<u32>(kinds, 0)
+    for k in 0..kinds {
+        let h = first.view_of()[k * 65536..(k + 1) * 65536]
+        let n: u64 = 0
+        for x in h { n = n + x }
+        if n == 0 { continue }
+        let (j, left) = find_rank(h, n * 99 / 100)
+        high[k] = j.to_u32()
+        found.push((k, j, left))
+    }
+    let out = Vec.new<(u64, u64)>()
+    if !big { for (k, j, _) in found { out.push((k, j)) }; return out }
+    let second = dur_hist(t, kinds, 0, high)
+    for (k, j, left) in found {
+        let (low, _) = find_rank(second.view_of()[k * 65536..(k + 1) * 65536], left)
+        out.push((k, (j << 16) | low))
+    }
+    out
+}
+
+/// Runs a query and returns its answer as tab-separated lines, the way ClickHouse prints it.
+pub fn answer(t: Table, q: u64) -> str needs { std.tasks.Tasks } {
+    let day = BASE_MS + 10 * 86400000
+    let o = ""
+    match q {
+        1 => o.push("${q1(t, 30000)}\n"),
+        2 => { let a = q2(t, 3); o.push("${a.sum}\n") },
+        3 => {
+            let g = q3(t)
+            for i in 0..g.len() { if g[i].count > 0 { o.push("${i}\t${g[i].count}\t${g[i].sum}\t${g[i].max}\n") } }
+        },
+        4 => { let a = q4(t, day, day + 86400000, 3); o.push("${a.count}\t${a.sum}\n") },
+        5 => { for s in q5(t) { o.push("${s.key}\t${s.count}\t${s.sum}\n") } },
+        6 => o.push("${q6(t, 3)}\n"),
+        7 => { for (k, v) in q7(t) { o.push("${k}\t${v}\n") } },
+        _ => { let (h, g) = q8(t); for i in 0..g.len() { if g[i].count > 0 { o.push("${h + i}\t${g[i].count}\t${g[i].sum}\n") } } },
+    }
+    o
+}

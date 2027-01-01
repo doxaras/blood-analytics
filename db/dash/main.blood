@@ -1,0 +1,251 @@
+namespace dash
+
+// Three background tasks talk to the server, each on its own connection, so that a slow query
+// holds up neither the counters nor the keys. This thread draws and reads input.
+
+
+
+// Character codes of the command keys.
+const KEY_C: u32 = 99
+const KEY_K: u32 = 107
+const KEY_P: u32 = 112
+const KEY_Q: u32 = 113
+const KEY_SLASH: u32 = 47
+const KEY_U: u32 = 117
+const KEY_W: u32 = 119
+
+const FRAME_NS: u64 = 100000000
+const REFRESH_NS: u64 = 1000000000
+/// Lines of a typed query's result that are kept.
+const KEEP_LINES: u64 = 100
+
+/// Sends one request and reads the whole response: status and body.
+priv fn ask(fd: std.os.Fd, method: str, path: str, body: str) -> (u64, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("${method} ${path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n")
+    b.push_str(body)
+    std.sys.Net.send(fd, b)?
+    let rx = std.bytes.Bytes.new()
+    let need: u64 = 0
+    let from: u64 = 0
+    let status: u64 = 0
+    loop {
+        if std.sys.Net.recv_upto(fd, mut rx, 262144)? == 0 { fail std.sys.io(std.sys.IoKind.UnexpectedEof, "response") }
+        let d: [u8] = rx.view_of()
+        if need == 0 {
+            let head = std.bytes.find(d, 0, d.len(), b"\r\n\r\n")
+            if head >= d.len() { continue }
+            let text = std.bytes.to_str(d[0..head]) ?? ""
+            if text.len() < 12 { fail std.sys.io(std.sys.IoKind.Invalid, "response") }
+            status = std.num.parse_u64(text[9..12]) ?? 0
+            from = head + 4
+            need = from
+            for line in text.split("\r\n") { let l = line.lower(); if l.starts_with("content-length: ") { need = from + (std.num.parse_u64(l[16..]) ?? 0) } }
+        }
+        if d.len() >= need { return (status, std.bytes.to_str(d[from..need]) ?? "") }
+    }
+}
+
+priv fn change(m: std.sync.Shared<std.sync.Mutex<Model>>, f: |mut Model| -> ()) { std.sync.Shared.with_mutex(m, |mut x: Model| { f(mut x) }) }
+priv fn look(m: std.sync.Shared<std.sync.Mutex<Model>>) -> Model { std.sync.Shared.with_mutex(m, |mut x: Model| -> Model { x.clone() }) }
+
+priv fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? }
+
+/// Reads the counters four times a second, for as long as the program runs.
+priv fn watch_counters(port: u16, m: std.sync.Shared<std.sync.Mutex<Model>>) needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        let _ = try {
+            let fd = connect(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            let due = std.perf.now_ns()
+            while true {
+                let (status, text) = ask(fd, "GET", "/stats", "")?
+                if status != 200 { fail std.sys.io(std.sys.IoKind.Invalid, "stats") }
+                let s = Sample { at: std.perf.now_ns(), rows: 0, batches: 0, flushes: 0, duplicates: 0 }
+                for l in text.split("\n") {
+                    let n = std.num.parse_u64(l[(l.find(" ") ?? l.len()) + (if l.contains(" ") { 1u64 } else { 0u64 })..]) ?? 0
+                    if l.starts_with("rows ") { s.rows = n }
+                    if l.starts_with("batches ") { s.batches = n }
+                    if l.starts_with("flushes ") { s.flushes = n }
+                    if l.starts_with("duplicates ") { s.duplicates = n }
+                }
+                change(m, |mut x: Model| { x.connected = true; x.sample(s) })
+                due = due + SAMPLE_NS
+                let now = std.perf.now_ns()
+                if due > now { std.time.sleep(std.time.nanos(due - now)) } else { due = now }
+            }
+        }
+        change(m, |mut x: Model| { x.connected = false })
+        std.time.sleep(std.time.millis(500))
+    }
+}
+
+/// Runs the panels' queries once a second, or at once after a key changed a filter.
+priv fn refresh_panels(port: u16, m: std.sync.Shared<std.sync.Mutex<Model>>, kick: std.sync.Channel<u64>) needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        let _ = try {
+            let fd = connect(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            while true {
+                let t0 = std.perf.now_ns()
+                let now = look(m)
+                if !now.paused {
+                    for i in 0..PANELS.len() {
+                        if i > 0 && now.last == 0 { break }
+                        let t = std.perf.now_ns()
+                        let (status, text) = ask(fd, "POST", "/query", sql_of(now, PANELS[i]))?
+                        let ns = std.perf.now_ns() - t
+                        let rows = cells(text, BUCKETS)
+                        if status != 200 { change(m, |mut x: Model| { x.error = text.trim().clone() }); break }
+                        if i == 0 && rows.len() == 1 && rows[0].len() == 2 { now.range(std.num.parse_u64(rows[0][0]) ?? 0, std.num.parse_u64(rows[0][1]) ?? 0) }
+                        now.results[i] = rows
+                        now.times[i].push(ns)
+                        if now.times[i].len() > 100 { let _ = try now.times[i].remove(0) }
+                        if i + 1 == PANELS.len() { now.error = "" }
+                    }
+                    // Show all panels' results together, so that they agree with each other.
+                    change(m, |mut x: Model| { 
+                        if x.window == now.window && same(x.kind, now.kind) {
+                            x.first = now.first; x.last = now.last; x.step = now.step; x.results = now.results.clone()
+                        }
+                        x.times = now.times.clone()
+                        x.error = now.error.clone()
+                    })
+                }
+                let spent = std.perf.now_ns() - t0
+                let _ = kick.recv_timeout(if spent < REFRESH_NS { REFRESH_NS - spent } else { 1 })
+            }
+        }
+        std.time.sleep(std.time.millis(500))
+    }
+}
+
+priv fn same(a: Option<u64>, b: Option<u64>) -> bool { (a ?? std.u64.MAX) == (b ?? std.u64.MAX) }
+
+/// Answers typed queries, one after another.
+priv fn answer_queries(port: u16, m: std.sync.Shared<std.sync.Mutex<Model>>, asked: std.sync.Channel<str>) needs { std.sys.Net } {
+    loop {
+        let sql = asked.recv() catch { std.sync.ChannelClosed {} => return }
+        let t = std.perf.now_ns()
+        let r = try {
+            let fd = connect(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            ask(fd, "POST", "/query", sql)?
+        } catch { std.sys.IoError { kind, .. } => (0u64, "no answer from the server: ${kind}") }
+        let (status, text) = r
+        let lines: u64 = 0
+        for x in std.bytes.of_str(text) { if x == '\n' { lines = lines + 1 } }
+        let a = Answer { sql, ok: status == 200, lines: cells(text, KEEP_LINES), rows: lines, ns: std.perf.now_ns() - t }
+        change(m, |mut x: Model| { x.answer = .Some(a.clone()); x.running = false })
+    }
+}
+
+/// Draws and reads input until the user quits or the terminal goes away.
+priv fn screen(mut h: terminal.Host, m: std.sync.Shared<std.sync.Mutex<Model>>, kick: std.sync.Channel<u64>, asked: std.sync.Channel<str>, depth: std.sys.ColorDepth)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let size = h.size()
+    let g = terminal.new_grid(std.num.max(size.ws_col.to_u64(), 1), std.num.max(size.ws_row.to_u64(), 1))
+    let enc = terminal.new_encoder(true)
+    enc.depth = depth
+    let out = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let keys = terminal.input_stream()
+    let ui = Ui { input: .None, mouse: .None, now: 0 }
+    let last_sql = ""
+    let next: u64 = 0
+    loop {
+        let now = std.perf.now_ns()
+        if now >= next {
+            ui.now = now
+            paint(mut g, look(m), ui)
+            out.clear()
+            let _ = terminal.diff(mut g, mut enc, mut out)
+            if out.len() > 0 && !h.write(out.view_of()) { return }
+            next = now + FRAME_NS
+        }
+        terminal.compact_input(mut keys, mut rx)
+        let due = if keys.deadline != 0 && keys.deadline < next { keys.deadline } else { next }
+        h.sync_input_deadline(keys.deadline)
+        let buf: [u8; 1024] = [0u8; 1024]
+        let got = h.read(due, mut buf)
+        if got < 0 { return }
+        if got > 0 { rx.push_bytes(buf[0..got.to_u64()]) }
+        let report = h.last_read_was_report()
+        loop {
+            let ev = if report { terminal.decode_host_report(mut keys, rx.view_of(), std.perf.now_ns()) } else { terminal.decode(mut keys, rx.view_of(), std.perf.now_ns()) }
+            match ev {
+                .None => break,
+                .Resize { cols, rows, .. } => { terminal.resize(mut g, std.num.max(cols.to_u64(), 1), std.num.max(rows.to_u64(), 1)); terminal.redraw(mut g, mut enc); next = 0 }
+                .Mouse { kind, col, row, .. } => { ui.mouse = if kind == terminal.MOUSE_LEAVE { .None } else { .Some((col.to_u64(), row.to_u64())) }; next = 0 }
+                .Paste { span } => {
+                    let text = std.bytes.to_str(rx.view_of()[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]) ?? ""
+                    if ui.input is .Some(s) { ui.input = .Some("${s}${text.replace("\r", " ").replace("\n", " ").replace("\t", " ")}") }
+                    next = 0
+                }
+                .Key { code, mods, kind, .. } => {
+                    if kind == terminal.KEY_RELEASE { continue }
+                    next = 0
+                    if mods & terminal.MOD_CTRL != 0 { if code == KEY_C { return }; if code == KEY_U && ui.input is .Some(_) { ui.input = .Some("") }; continue }
+                    if ui.input is .Some(old) {
+                        let s = old.clone()
+                        if code == terminal.KEY_ESCAPE { ui.input = .None; change(m, |mut x: Model| { x.answer = .None }) }
+                        else if code == terminal.KEY_ENTER {
+                            ui.input = .None
+                            if s.trim().len() > 0 {
+                                last_sql = s.clone()
+                                change(m, |mut x: Model| { x.running = true })
+                                let _ = asked.try_send(s.clone())
+                            }
+                        }
+                        else if code == terminal.KEY_BACKSPACE { let n = s.len(); while n > 0 { n = n - 1; if s.is_char_boundary(n) { break } }; ui.input = .Some(s[0..n].clone()) }
+                        else if code == terminal.KEY_UP { ui.input = .Some(last_sql.clone()) }
+                        else if typed(code) { let t = s.clone(); t.push_char(std.text.Char(code)); ui.input = .Some(t) }
+                        continue
+                    }
+                    if code == KEY_Q { return }
+                    if code == KEY_SLASH { ui.input = .Some(last_sql.clone()) }
+                    if code == terminal.KEY_ESCAPE { change(m, |mut x: Model| { x.answer = .None }) }
+                    if code == KEY_P { change(m, |mut x: Model| { x.paused = !x.paused }); let _ = kick.try_send(0) }
+                    if code == KEY_W { change(m, |mut x: Model| { x.window = (x.window + 1) % WINDOWS.len() }); let _ = kick.try_send(0) }
+                    if code == KEY_K { change(m, |mut x: Model| { x.kind = if x.kind is .Some(k) { if k >= 7 { .None } else { .Some(k + 1) } } else { .Some(0) } }); let _ = kick.try_send(0) }
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+/// Whether a key types a character, rather than being a function key, which have private-use codes.
+priv fn typed(code: u32) -> bool { code >= 32 && code != 127 && !(code >= 0xd800 && code < 0xf900) && code < 0x110000 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let args = std.os.args()
+        let port: Option<u64> = if args.len() == 1 { try std.num.parse_u64(args[0]) } else { .None }
+        let p = port ?? 0
+        if p == 0 || p > 65535 { std.sys.Stdio.eprintln("usage: dash PORT (of a running server)"); return 2u8 }
+        // By convention any NO_COLOR turns colours off, but "0" can only be meant to keep them.
+        let wanted = std.sys.Env.var("NO_COLOR") is .Some(v) && v == "0" && std.sys.Env.var("COLORTERM") is .Some(c) && (c == "truecolor" || c == "24bit")
+        let depth = if wanted { std.sys.ColorDepth.Truecolor } else { terminal.caps_from_env().color }
+        let h = terminal.Host.open()
+        if !h.is_tty() { std.sys.Stdio.eprintln("dash: needs a terminal"); let _ = terminal.Host.close(move h); return 1u8 }
+        let m = std.sync.Shared.new_mutex<Model>(Model.of(p.to_u16()))
+        defer std.sync.Shared.release_mutex_with(move m, |move _x: Model| { () })
+        let kick = std.sync.Channel.new<u64>(8)
+        defer std.sync.Channel.release(move kick)
+        let asked = std.sync.Channel.new<str>(8)
+        defer std.sync.Channel.release(move asked)
+        scope {
+            let a = fork { watch_counters(p.to_u16(), m) }
+            let b = fork { refresh_panels(p.to_u16(), m, kick) }
+            let c = fork { answer_queries(p.to_u16(), m, asked) }
+            screen(mut h, m, kick, asked, depth)
+            // The tasks may be waiting for the server, so leave without them once the terminal is restored.
+            let code = terminal.Host.close(move h)
+            std.sys.Process.exit(if code == 0 { 0u8 } else { 1u8 })
+            a.join_ok(); b.join_ok(); c.join_ok()
+        }
+    }
+    0u8
+}

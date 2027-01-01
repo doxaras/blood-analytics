@@ -1,0 +1,87 @@
+namespace dash
+
+priv fn text(g: terminal.Grid) -> str {
+    let o = ""
+    for y in 0..g.rows { for x in 0..g.cols { o.push(terminal.cell_text(g, x, y)) }; o.push("\n") }
+    o
+}
+
+priv fn busy() -> Model {
+    let m = Model.of(8123)
+    m.connected = true
+    for i in 0..41u64 { m.sample(Sample { at: 100000000000 + i * SAMPLE_NS, rows: i * 250000, batches: i * 10, flushes: i * 5, duplicates: 3 }) }
+    m.range(1000000000, 1767225600000)
+    m.results[1] = cells("0\t500\n1\t1000\n59\t10\n", 60)
+    m.results[2] = cells("7\t4000000\n0\t2000000\n", 60)
+    m.results[3] = cells("3\t4000000\t58800\n", 60)
+    m.results[4] = cells("999999\t12\n", 60)
+    m.times[1].push(2340000)
+    m
+}
+
+test "every size paints without a fault, and the numbers are on screen" {
+    let empty = Model.of(1)
+    let m = busy()
+    let asked = busy()
+    asked.answer = .Some(Answer { sql: "SELECT user FROM events", ok: true, lines: cells("1\t22222222222222222222\t3\n4\t5\t6\n", 100), rows: 2000, ns: 1 })
+    let failed = busy()
+    failed.answer = .Some(Answer { sql: "SELECT", ok: false, lines: cells("expected an expression", 100), rows: 1, ns: 1 })
+    for (w, h) in [(1u64, 1u64), (79, 30), (80, 22), (81, 23), (100, 30), (117, 24), (118, 40), (300, 90), (500, 22)] {
+        let g = terminal.new_grid(w, h)
+        for x in [empty.clone(), m.clone(), asked.clone(), failed.clone()] { for input in [Option<str>.None, .Some(""), .Some("SELECT é ${WINDOW_NAMES[0]} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")] {
+            for mouse in [Option<(u64, u64)>.None, .Some((w / 4, 9u64)), .Some((w - 1, h - 1))] { paint(mut g, x, Ui { input: input.clone(), mouse, now: 0 }) }
+        } }
+    }
+    let g = terminal.new_grid(140, 40)
+    paint(mut g, m, Ui { input: .None, mouse: .None, now: 0 })
+    let t = text(g)
+    for s in ["live on port 8123", "10,000,000", "1.00M", "40", "50.0K", "last 5 minutes", "58,800", "999999", "2.3"] { assert t.contains(s) }
+}
+
+test "rates follow the samples, with gaps before the first and a fresh start after a restart" {
+    let m = busy()
+    let v = rates(m.samples, 60, 60000000000)
+    assert v[0] is .None && v[49] is .None
+    for i in 50..60u64 { assert v[i] is .Some(x) && x > 999999.0 && x < 1000001.0 }
+    m.sample(Sample { at: 200000000000, rows: 5, batches: 1, flushes: 1, duplicates: 0 })
+    assert m.samples.len() == 1 && recent(m.samples, 1) is .None
+    // A restarted server keeps its rows but counts batches from zero.
+    m.sample(Sample { at: 201000000000, rows: 5, batches: 0, flushes: 0, duplicates: 0 })
+    m.sample(Sample { at: 202000000000, rows: 9, batches: 1, flushes: 1, duplicates: 0 })
+    assert m.samples.len() == 2
+    let g = terminal.new_grid(140, 40)
+    paint(mut g, m, Ui { input: .None, mouse: .None, now: 0 })
+    assert text(g).contains("live on port")
+}
+
+test "numbers and ranges" {
+    assert commas(0) == "0" && commas(999) == "999" && commas(1000) == "1,000" && commas(12345678) == "12,345,678"
+    assert short(0.0) == "0" && short(999.0) == "999" && short(999.7) == "1.00K" && short(1006.0) == "1.01K" && short(12340.0) == "12.3K" && short(999400.0) == "999K" && short(5.0e9) == "5.00B"
+    assert nice(0.5) == 1.0 && nice(1.1) == 2.0 && nice(300.0) == 500.0 && nice(5001.0) == 10000.0
+    assert span(500) == "500 ms" && span(5000) == "5 s" && span(90000) == "90 s" && span(300000) == "5 min" && span(86400000) == "24 h"
+    assert millis(2340000) == "2.3" && at_rank([], 0.5) == 0 && at_rank([3, 1, 2], 0.99) == 3
+    let m = Model.of(1)
+    m.range(1000, 1000000)
+    assert m.step == 5000
+    // A window longer than all of time still makes valid SQL.
+    assert !sql_of(m, .Time).contains("-${m.step * BUCKETS}")
+    m.window = 4
+    m.range(5, 1204)
+    assert m.step == 20
+    m.range(7, 7)
+    assert m.step == 1
+}
+
+test "an empty database, and one whose events are all near 1970" {
+    for (first, last) in [(0u64, 0u64), (1, 1), (5, 59), (0, 61), (1000, 400000)] { for w in 0..WINDOWS.len() {
+        let m = Model.of(1)
+        m.window = w
+        m.range(first, last)
+        for p in PANELS { assert sql_of(m, p).starts_with("SELECT") }
+        m.sample(Sample { at: 1, rows: 0, batches: 0, flushes: 0, duplicates: 0 })
+        m.sample(Sample { at: 2, rows: 0, batches: 0, flushes: 0, duplicates: 0 })
+        let g = terminal.new_grid(140, 40)
+        paint(mut g, m, Ui { input: .None, mouse: .Some((130u64, 12u64)), now: 0 })
+        if last == 0 { assert text(g).contains("no rows yet") }
+    } }
+}

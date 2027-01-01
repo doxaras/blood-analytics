@@ -1,0 +1,260 @@
+namespace engine
+
+// SQL text to syntax tree. The tree is an arena: a node refers to earlier nodes by index.
+
+@derive(Show) pub struct SqlError { what: str }
+
+pub enum Ast { Num(u64), Float(f64), Name(str), Call { name: str, params: Vec<f64>, args: Vec<u64> } }
+
+pub struct Query {
+    ast: Vec<Ast>,
+    /// Output expressions with their aliases ("" for none). `SELECT *` gives the six columns.
+    select: Vec<(u64, str)>,
+    filter: Option<u64>,
+    group: Vec<u64>,
+    having: Option<u64>,
+    /// Expression, and whether descending.
+    order: Vec<(u64, bool)>,
+    limit: Option<u64>,
+    offset: u64,
+}
+
+pub const COLUMNS: [str; 6] = ["ts", "user", "kind", "country", "dur", "price"]
+
+pub fn one_of(list: [str], s: str) -> bool { for x in list { if x == s { return true } }; false }
+
+priv enum Tok { Num(u64), Float(f64), Word(str), Sym(str), End }
+
+priv fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn is_word(c: u8) -> bool { is_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+
+priv fn lex(sql: str) -> Vec<Tok> fails { SqlError } {
+    let d = std.bytes.of_str(sql)
+    let out = Vec.new<Tok>()
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == 32 || (c >= 9 && c <= 13) { i = i + 1; continue }
+        let j = i
+        if is_word(c) || (c == 46 && i + 1 < d.len() && is_digit(d[i + 1])) {
+            let number = is_digit(c) || c == 46
+            // A number may have a point and an exponent.
+            while j < d.len() && (is_word(d[j]) || (number && (d[j] == 46 || ((d[j] == 43 || d[j] == 45) && (d[j - 1] == 101 || d[j - 1] == 69))))) { j = j + 1 }
+            let s = std.bytes.to_str(d.view_of()[i..j]) ?? ""
+            if !number { out.push(.Word(s)) } else {
+                let whole = true
+                for x in d.view_of()[i..j] { if !is_digit(x) { whole = false } }
+                if whole {
+                    let n: Option<u64> = try std.num.parse_u64(s)
+                    out.push(.Num(n ?? fail SqlError { what: "number ${s} is too large" }))
+                } else {
+                    let f: Option<f64> = try std.num.parse_f64(s)
+                    out.push(.Float(f ?? fail SqlError { what: "bad number ${s}" }))
+                }
+            }
+        } else {
+            j = i + 1
+            if j < d.len() {
+                let two = std.bytes.to_str(d.view_of()[i..i + 2]) ?? ""
+                if two == "<=" || two == ">=" || two == "!=" || two == "<>" || two == "==" { j = i + 2 }
+            }
+            let s = std.bytes.to_str(d.view_of()[i..j]) ?? "?"
+            if !one_of(["(", ")", ",", "+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=", "!=", "<>", "==", ";"], s) {
+                fail SqlError { what: "unexpected character at byte ${i + 1}" }
+            }
+            out.push(.Sym(s))
+        }
+        i = j
+    }
+    out.push(.End)
+    out
+}
+
+priv struct Parser { toks: Vec<Tok>, at: u64, ast: Vec<Ast>, depth: u64 }
+
+priv const RESERVED: [str; 17] = ["select", "from", "where", "group", "by", "having", "order", "limit", "offset", "as", "and", "or", "not", "in", "between", "asc", "desc"]
+
+priv fn Parser.show(p: Parser) -> str {
+    match p.toks[p.at] { .Num(n) => "${n}", .Float(f) => "${f}", .Word(w) => w.clone(), .Sym(s) => s.clone(), .End => "the end" }
+}
+priv fn Parser.word(p: Parser, w: str) -> bool { if p.toks[p.at] is .Word(x) { x.lower() == w } else { false } }
+priv fn Parser.eat(mut p: Parser, w: str) -> bool { if p.word(w) { p.at = p.at + 1; true } else { false } }
+priv fn Parser.sym(p: Parser, s: str) -> bool { if p.toks[p.at] is .Sym(x) { x == s } else { false } }
+priv fn Parser.eat_sym(mut p: Parser, s: str) -> bool { if p.sym(s) { p.at = p.at + 1; true } else { false } }
+priv fn Parser.want(mut p: Parser, w: str) fails { SqlError } { if !p.eat(w) { fail SqlError { what: "expected ${w.upper()} but found ${p.show()}" } } }
+priv fn Parser.want_sym(mut p: Parser, s: str) fails { SqlError } { if !p.eat_sym(s) { fail SqlError { what: "expected ${s} but found ${p.show()}" } } }
+priv fn Parser.add(mut p: Parser, move a: Ast) -> u64 { p.ast.push(move a); p.ast.len() - 1 }
+priv fn Parser.call(mut p: Parser, name: str, args: Vec<u64>) -> u64 { p.add(.Call { name: name.clone(), params: [], args: args.clone() }) }
+
+priv fn Parser.expr(mut p: Parser) -> u64 fails { SqlError } {
+    p.depth = p.depth + 1
+    if p.depth > 60 { fail SqlError { what: "expression is nested too deeply" } }
+    let a = p.and_expr()?
+    while p.eat("or") { let b = p.and_expr()?; a = p.call("or", [a, b]) }
+    p.depth = p.depth - 1
+    a
+}
+
+priv fn Parser.and_expr(mut p: Parser) -> u64 fails { SqlError } {
+    let a = p.not_expr()?
+    while p.eat("and") { let b = p.not_expr()?; a = p.call("and", [a, b]) }
+    a
+}
+
+priv fn Parser.not_expr(mut p: Parser) -> u64 fails { SqlError } {
+    let n: u64 = 0
+    while p.eat("not") { n = n + 1 }
+    let a = p.compare()?
+    if n > 0 { a = p.call("not", [a]) }
+    if n > 0 && n % 2 == 0 { a = p.call("not", [a]) }
+    a
+}
+
+priv fn Parser.compare(mut p: Parser) -> u64 fails { SqlError } {
+    let a = p.sum()?
+    loop {
+        let op = ""
+        for s in ["=", "==", "!=", "<>", "<", "<=", ">", ">="] { if p.sym(s) { op = s.clone() } }
+        if op.len() > 0 {
+            p.at = p.at + 1
+            let b = p.sum()?
+            a = p.call(if op == "==" { "=" } else if op == "<>" { "!=" } else { op }, [a, b])
+            continue
+        }
+        let negate = p.word("not")
+        if negate { p.at = p.at + 1 }
+        if p.eat("in") {
+            p.want_sym("(")?
+            let any: Option<u64> = .None
+            loop {
+                let b = p.sum()?
+                let eq = p.call("=", [a, b])
+                any = .Some(if any is .Some(x) { p.call("or", [x, eq]) } else { eq })
+                if !p.eat_sym(",") { break }
+            }
+            p.want_sym(")")?
+            a = any ?? a
+        } else if p.eat("between") {
+            let lo = p.sum()?
+            p.want("and")?
+            let hi = p.sum()?
+            let x = p.call(">=", [a, lo])
+            let y = p.call("<=", [a, hi])
+            a = p.call("and", [x, y])
+        } else if negate { fail SqlError { what: "expected IN or BETWEEN but found ${p.show()}" } } else { return a }
+        if negate { a = p.call("not", [a]) }
+    }
+}
+
+priv fn Parser.sum(mut p: Parser) -> u64 fails { SqlError } {
+    let a = p.product()?
+    loop {
+        let op = if p.sym("+") { "+" } else if p.sym("-") { "-" } else { return a }
+        p.at = p.at + 1
+        let b = p.product()?
+        a = p.call(op, [a, b])
+    }
+}
+
+priv fn Parser.product(mut p: Parser) -> u64 fails { SqlError } {
+    let a = p.unary()?
+    loop {
+        let op = if p.sym("*") { "*" } else if p.sym("/") { "/" } else if p.sym("%") { "%" } else { return a }
+        p.at = p.at + 1
+        let b = p.unary()?
+        a = p.call(op, [a, b])
+    }
+}
+
+priv fn Parser.unary(mut p: Parser) -> u64 fails { SqlError } {
+    let negate = false
+    while p.sym("-") || p.sym("+") { if p.sym("-") { negate = !negate }; p.at = p.at + 1 }
+    let a = p.atom()?
+    if negate { p.call("neg", [a]) } else { a }
+}
+
+priv fn Parser.atom(mut p: Parser) -> u64 fails { SqlError } {
+    let t = p.toks[p.at].clone()
+    match t {
+        .Num(n) => { p.at = p.at + 1; p.add(.Num(n)) }
+        .Float(f) => { p.at = p.at + 1; p.add(.Float(f)) }
+        .Sym(s) if s == "(" => { p.at = p.at + 1; let a = p.expr()?; p.want_sym(")")?; a }
+        .Word(w) => {
+            if one_of(RESERVED, w.lower()) { fail SqlError { what: "expected an expression but found ${w}" } }
+            p.at = p.at + 1
+            if !p.sym("(") { return p.add(.Name(w.clone())) }
+            let name = w.lower()
+            let params = Vec.new<f64>()
+            let args = p.args()?
+            if p.sym("(") {
+                // quantileExact(0.9)(x): the first list holds constants.
+                for a in args { match p.ast[a] {
+                    .Num(n) => params.push(n.to_f64()), .Float(f) => params.push(f),
+                    _ => fail SqlError { what: "the parameters of ${w} must be numbers" },
+                } }
+                args = p.args()?
+            }
+            p.add(.Call { name, params, args })
+        }
+        _ => fail SqlError { what: "expected an expression but found ${p.show()}" },
+    }
+}
+
+/// `(a, b)`, `()`, `(*)` or `(DISTINCT a)`. Distinct is a marker call around the argument.
+priv fn Parser.args(mut p: Parser) -> Vec<u64> fails { SqlError } {
+    let out = Vec.new<u64>()
+    p.want_sym("(")?
+    if p.eat_sym(")") { return out }
+    if p.eat_sym("*") { p.want_sym(")")?; return out }
+    let distinct = p.eat("distinct")
+    loop { out.push(p.expr()?); if !p.eat_sym(",") { break } }
+    p.want_sym(")")?
+    if distinct { let d = p.call("distinct", out); out = [d] }
+    out
+}
+
+pub fn parse_sql(sql: str) -> Query fails { SqlError } {
+    if sql.len() > 20000 { fail SqlError { what: "query is too long" } }
+    let p = Parser { toks: lex(sql)?, at: 0, ast: [], depth: 0 }
+    let q = Query { ast: [], select: [], filter: .None, group: [], having: .None, order: [], limit: .None, offset: 0 }
+    p.want("select")?
+    loop {
+        if p.eat_sym("*") { for c in COLUMNS { q.select.push((p.add(.Name(c.clone())), "")) } } else {
+            let e = p.expr()?
+            let alias = ""
+            let named = p.eat("as")
+            if p.toks[p.at] is .Word(w) {
+                if !one_of(RESERVED, w.lower()) { alias = w.clone(); p.at = p.at + 1 }
+            }
+            if named && alias.len() == 0 { fail SqlError { what: "expected a name after AS but found ${p.show()}" } }
+            q.select.push((e, alias))
+        }
+        if !p.eat_sym(",") { break }
+    }
+    p.want("from")?
+    if !p.eat("events") { fail SqlError { what: "the only table is events, not ${p.show()}" } }
+    if p.eat("where") { q.filter = .Some(p.expr()?) }
+    if p.eat("group") { p.want("by")?; loop { q.group.push(p.expr()?); if !p.eat_sym(",") { break } } }
+    if p.eat("having") { q.having = .Some(p.expr()?) }
+    if p.eat("order") {
+        p.want("by")?
+        loop {
+            let e = p.expr()?
+            let desc = p.eat("desc")
+            if !desc { let _ = p.eat("asc") }
+            q.order.push((e, desc))
+            if !p.eat_sym(",") { break }
+        }
+    }
+    if p.eat("limit") { q.limit = .Some(p.count()?) }
+    if p.eat("offset") { q.offset = p.count()? }
+    let _ = p.eat_sym(";")
+    if !(p.toks[p.at] is .End) { fail SqlError { what: "unexpected ${p.show()}" } }
+    q.ast = p.ast
+    q
+}
+
+priv fn Parser.count(mut p: Parser) -> u64 fails { SqlError } {
+    if p.toks[p.at] is .Num(n) { p.at = p.at + 1; return n }
+    fail SqlError { what: "expected a whole number but found ${p.show()}" }
+}

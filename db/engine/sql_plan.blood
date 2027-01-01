@@ -1,0 +1,396 @@
+namespace engine
+
+// Names and types resolved, ready to run. Expressions are lists of nodes in which equal
+// expressions are the same node, so nothing is computed twice, and `GROUP BY x + 1` is found again
+// in `SELECT x + 1`. Integers behave as in ClickHouse: unsigned or signed 64 bits, wrapping.
+
+@derive(Copy, std.Eq) pub enum Ty { U, I, F }
+@derive(Copy, std.Eq) pub enum Op { Const, Col, Add, Sub, Mul, Div, IntDiv, Mod, Eq, Ne, Lt, Le, And, Or, Not, If, ToFloat, Up, Down }
+
+/// `Up` and `Down` map any value to a `U` that sorts the same way, or the opposite way.
+/// For `Const`, `k` holds the bits of the value; for `Col`, the column number. Otherwise `a`, `b`
+/// and `c` are the operands.
+@derive(Copy, std.Eq) pub struct Node { op: Op, ty: Ty, a: u64, b: u64, c: u64, k: u64 }
+
+@derive(Copy, std.Eq) pub enum AggKind { SumInt, SumFloat, Min, Max, Uniq, Quantile }
+@derive(Copy) pub struct AggCall { kind: AggKind, arg: u64, p: f64 }
+
+pub struct Plan {
+    /// Expressions over the table's columns, and the conditions of WHERE that must all hold.
+    row: Vec<Node>,
+    filters: Vec<u64>,
+    grouped: bool,
+    keys: Vec<u64>,
+    aggs: Vec<AggCall>,
+    /// Expressions over the group: columns are the keys, then the row count, then the aggregates.
+    /// Without grouping this is `row`.
+    out: Vec<Node>,
+    having: Option<u64>,
+    select: Vec<u64>,
+    /// Nodes to sort by, always ascending.
+    order: Vec<(u64, bool)>,
+    limit: Option<u64>,
+    offset: u64,
+}
+
+// ---- Ranges ----
+
+/// What is known about a value: between `lo` and `hi`, or nothing. Bounds stay inside +-2^62, so
+/// a known range also means that 64-bit arithmetic did not wrap.
+@derive(Copy) pub struct Range { known: bool, lo: i64, hi: i64 }
+
+pub const ANY: Range = Range { known: false, lo: 0, hi: 0 }
+priv const BIG: i64 = 4611686018427387904
+priv const BIT: Range = Range { known: true, lo: 0, hi: 1 }
+
+pub fn range_of(lo: i64, hi: i64) -> Range { if lo <= 0 - BIG || hi >= BIG { ANY } else { Range { known: true, lo, hi } } }
+pub fn Range.one(r: Range) -> bool { r.known && r.lo == r.hi }
+/// Whether the value, as a condition, certainly holds or certainly fails.
+pub fn Range.yes(r: Range) -> bool { r.known && (r.lo > 0 || r.hi < 0) }
+pub fn Range.no(r: Range) -> bool { r.known && r.lo == 0 && r.hi == 0 }
+priv fn truth(yes: bool, no: bool) -> Range { if yes { range_of(1, 1) } else if no { range_of(0, 0) } else { BIT } }
+
+priv fn mul_range(a: Range, b: Range) -> Range {
+    let m = std.num.max(a.lo.to_f64().abs(), a.hi.to_f64().abs()) * std.num.max(b.lo.to_f64().abs(), b.hi.to_f64().abs())
+    if m > 4.0e18 { return ANY }
+    let v = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi]
+    let lo = v[0]
+    let hi = v[0]
+    for x in v { lo = std.num.min(lo, x); hi = std.num.max(hi, x) }
+    range_of(lo, hi)
+}
+
+/// The range of node `n`, given those of all earlier nodes. `cols` are the columns' ranges.
+pub fn node_range(n: Node, r: [Range], cols: [Range]) -> Range {
+    if n.ty is .F { return ANY }
+    if n.op is .Up | .Down | .ToFloat { return ANY }
+    if n.op is .Const { return if n.ty is .U && n.k > BIG.to_u64() { ANY } else { range_of(n.k.to_i64(), n.k.to_i64()) } }
+    if n.op is .Col { return if n.k < cols.len() { cols[n.k] } else { ANY } }
+    let a = r[n.a]
+    let b = r[n.b]
+    match n.op {
+        .And => return truth(a.yes() && b.yes(), a.no() || b.no()),
+        .Or => return truth(a.yes() || b.yes(), a.no() && b.no()),
+        .Not => return truth(a.no(), a.yes()),
+        .If => {
+            let c = r[n.c]
+            if a.yes() { return b }
+            if a.no() { return c }
+            return if b.known && c.known { range_of(std.num.min(b.lo, c.lo), std.num.max(b.hi, c.hi)) } else { ANY }
+        }
+        _ => (),
+    }
+    let both = a.known && b.known
+    match n.op {
+        .Eq => return truth(both && a.one() && b.one() && a.lo == b.lo, both && (a.hi < b.lo || b.hi < a.lo)),
+        .Ne => return truth(both && (a.hi < b.lo || b.hi < a.lo), both && a.one() && b.one() && a.lo == b.lo),
+        .Lt => return truth(both && a.hi < b.lo, both && a.lo >= b.hi),
+        .Le => return truth(both && a.hi <= b.lo, both && a.lo > b.hi),
+        _ => (),
+    }
+    if !both { return ANY }
+    match n.op {
+        .Add => range_of(a.lo + b.lo, a.hi + b.hi),
+        .Sub => range_of(a.lo - b.hi, a.hi - b.lo),
+        .Mul => mul_range(a, b),
+        .IntDiv => {
+            if b.lo <= 0 && b.hi >= 0 { return ANY }
+            let v = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi]
+            let lo = v[0]
+            let hi = v[0]
+            for x in v { lo = std.num.min(lo, x); hi = std.num.max(hi, x) }
+            range_of(lo, hi)
+        }
+        .Mod => {
+            if b.lo <= 0 && b.hi >= 0 { return ANY }
+            if b.one() && (a.lo >= 0 || a.hi <= 0) && a.lo / b.lo == a.hi / b.lo { return range_of(a.lo % b.lo, a.hi % b.lo) }
+            let m = std.num.max(std.num.max(b.lo, 0 - b.lo), std.num.max(b.hi, 0 - b.hi)) - 1
+            range_of(if a.lo >= 0 { 0i64 } else { 0 - m }, if a.hi <= 0 { 0i64 } else if a.lo >= 0 { std.num.min(m, a.hi) } else { m })
+        }
+        _ => ANY,
+    }
+}
+
+pub fn node_ranges(nodes: [Node], cols: [Range], mut out: Vec<Range>) {
+    out.clear()
+    for n in nodes { out.push(node_range(n, out, cols)) }
+}
+
+// ---- Binding ----
+
+/// Adds a node, or finds an equal one. Whole-number expressions of constants become constants.
+priv fn add_node(mut v: Vec<Node>, n: Node) -> u64 {
+    let node = n
+    if !(n.op is .Const | .Col) && !(n.ty is .F) {
+        if v[n.a].op is .Const && v[n.b].op is .Const && (!(n.op is .If) || v[n.c].op is .Const) {
+            let r = Vec.new<Range>()
+            node_ranges(v, [], mut r)
+            let x = node_range(n, r, [])
+            if x.one() { node = Node { op: .Const, ty: n.ty, a: 0, b: 0, c: 0, k: x.lo.to_u64() } }
+        }
+    }
+    for i in 0..v.len() { if v[i] == node { return i } }
+    v.push(node)
+    v.len() - 1
+}
+
+priv fn constant(mut v: Vec<Node>, ty: Ty, k: u64) -> u64 { add_node(mut v, Node { op: .Const, ty, a: 0, b: 0, c: 0, k }) }
+priv fn column(mut v: Vec<Node>, ty: Ty, k: u64) -> u64 { add_node(mut v, Node { op: .Col, ty, a: 0, b: 0, c: 0, k }) }
+priv fn to_float(mut v: Vec<Node>, a: u64) -> u64 {
+    if v[a].ty is .F { return a }
+    if v[a].op is .Const { let k = v[a].k; let f = if v[a].ty is .I { k.to_i64().to_f64() } else { k.to_f64() }; return constant(mut v, .F, f.to_bits()) }
+    add_node(mut v, Node { op: .ToFloat, ty: .F, a, b: a, c: 0, k: 0 })
+}
+
+/// Builds the node for a scalar function, choosing its type and converting its operands.
+priv fn apply(mut v: Vec<Node>, name: str, x: [u64]) -> u64 fails { SqlError } {
+    let arity: u64 = match name { "not" | "neg" | "tofloat64" => 1, "if" => 3, _ => 2 }
+    let op: Op = match name {
+        "+" => .Add, "-" | "neg" => .Sub, "*" => .Mul, "/" => .Div, "intdiv" => .IntDiv, "%" | "modulo" => .Mod,
+        "=" => .Eq, "!=" => .Ne, "<" | ">" => .Lt, "<=" | ">=" => .Le, "and" => .And, "or" => .Or, "not" => .Not, "if" => .If,
+        "tofloat64" => .ToFloat,
+        _ => fail SqlError { what: "unknown function ${name}" },
+    }
+    if x.len() != arity { fail SqlError { what: "${name} takes ${arity} arguments, not ${x.len()}" } }
+    if op is .ToFloat { return to_float(mut v, x[0]) }
+    let a = x[0]
+    let b = if arity > 1 { x[1] } else { a }
+    let c: u64 = if arity > 2 { x[2] } else { 0 }
+    if name == "neg" {
+        if v[a].ty is .F { let z = constant(mut v, .F, 1u64 << 63); return add_node(mut v, Node { op: .Sub, ty: .F, a: z, b: a, c: 0, k: 0 }) }
+        b = a
+        a = constant(mut v, .U, 0)
+    }
+    if name == ">" || name == ">=" { let s = a; a = b; b = s }
+    let float = v[a].ty is .F || v[b].ty is .F
+    let signed = v[a].ty is .I || v[b].ty is .I
+    let ty: Ty = match op {
+        .And | .Or | .Not => {
+            if float { fail SqlError { what: "a condition must be a whole number, not a fraction" } }
+            Ty.U
+        }
+        .IntDiv | .Mod => {
+            if float { fail SqlError { what: "${name} needs whole numbers" } }
+            if signed { Ty.I } else { Ty.U }
+        }
+        .Div => { a = to_float(mut v, a); b = to_float(mut v, b); Ty.F }
+        .Eq | .Ne | .Lt | .Le => { if float { a = to_float(mut v, a); b = to_float(mut v, b) }; Ty.U }
+        .If => {
+            if v[a].ty is .F { fail SqlError { what: "a condition must be a whole number, not a fraction" } }
+            if v[b].ty is .F || v[c].ty is .F { b = to_float(mut v, b); c = to_float(mut v, c); Ty.F } else if v[b].ty == v[c].ty { v[b].ty } else {
+                // A non-negative constant fits either type.
+                for i in [b, c] { if v[i].ty is .U && !(v[i].op is .Const && v[i].k < BIG.to_u64()) {
+                    fail SqlError { what: "both results of if must be signed, or both unsigned" }
+                } }
+                Ty.I
+            }
+        }
+        _ => if float { a = to_float(mut v, a); b = to_float(mut v, b); Ty.F } else if signed || op is .Sub { Ty.I } else { Ty.U },
+    }
+    add_node(mut v, Node { op, ty, a, b, c, k: 0 })
+}
+
+/// `steps` bounds the work, since aliases that use aliases can expand exponentially.
+priv struct Binder { q: Query, plan: Plan, open: Vec<str>, steps: u64 }
+
+priv fn Binder.step(mut b: Binder) fails { SqlError } {
+    b.steps = b.steps + 1
+    if b.steps > 20000 { fail SqlError { what: "query is too complex" } }
+}
+
+priv fn is_agg(name: str) -> bool { one_of(["count", "sum", "min", "max", "avg", "uniqexact", "quantileexact", "countif", "sumif", "avgif"], name) }
+
+/// What an alias stands for. An alias inside its own definition means the column.
+priv fn Binder.alias(b: Binder, name: str) -> Option<u64> {
+    if b.open.contains(name) { return .None }
+    for (e, a) in b.q.select { if a == name { return .Some(e) } }
+    .None
+}
+
+priv fn Binder.has_agg(mut b: Binder, e: u64) -> bool {
+    b.steps = b.steps + 1
+    if b.steps > 20000 { return false }
+    match b.q.ast[e].clone() {
+        .Call { name, params: _, args } => {
+            if is_agg(name) { return true }
+            for a in args { if b.has_agg(a) { return true } }
+            false
+        }
+        .Name(n) => { if b.alias(n) is .Some(x) { b.open.push(n); let r = b.has_agg(x); let _ = try b.open.pop(); r } else { false } }
+        _ => false,
+    }
+}
+
+/// Binds an expression over the table's rows.
+priv fn Binder.row(mut b: Binder, e: u64) -> u64 fails { SqlError } {
+    b.step()?
+    match b.q.ast[e].clone() {
+        .Num(n) => constant(mut b.plan.row, .U, n),
+        .Float(f) => constant(mut b.plan.row, .F, f.to_bits()),
+        .Name(n) => {
+            if b.alias(n) is .Some(x) { b.open.push(n); let r = b.row(x)?; let _ = try b.open.pop(); return r }
+            for i in 0..COLUMNS.len() { if COLUMNS[i] == n { return column(mut b.plan.row, .U, i) } }
+            fail SqlError { what: "unknown column ${n}" }
+        }
+        .Call { name, params, args } => {
+            if is_agg(name) { fail SqlError { what: "${name} can't be used in WHERE, GROUP BY or another aggregate" } }
+            if params.len() > 0 { fail SqlError { what: "${name} takes no parameters" } }
+            let x = Vec.new<u64>()
+            for a in args { x.push(b.row(a)?) }
+            apply(mut b.plan.row, name, x)?
+        }
+    }
+}
+
+/// The output column of an aggregate, added if it is new.
+priv fn Binder.agg(mut b: Binder, kind: AggKind, arg: u64, p: f64) -> u64 {
+    let n = b.plan.aggs.len()
+    let at = n
+    for i in 0..n { if b.plan.aggs[i].kind == kind && b.plan.aggs[i].arg == arg && b.plan.aggs[i].p == p { at = i } }
+    if at == n { b.plan.aggs.push(AggCall { kind, arg, p }) }
+    let ty: Ty = if kind is .Uniq { Ty.U } else { b.plan.row[arg].ty }
+    let first = b.plan.keys.len() + 1
+    column(mut b.plan.out, ty, first + at)
+}
+
+priv fn Binder.sum(mut b: Binder, arg: u64) -> u64 { let k: AggKind = if b.plan.row[arg].ty is .F { .SumFloat } else { .SumInt }; b.agg(k, arg, 0.0) }
+
+/// `if(cond, x, 0)` over rows, for the -If aggregates.
+priv fn Binder.only(mut b: Binder, x: u64, cond: u64) -> u64 fails { SqlError } {
+    let z = constant(mut b.plan.row, .U, 0)
+    apply(mut b.plan.row, "if", [cond, x, z])?
+}
+
+/// Binds an expression over groups.
+priv fn Binder.group(mut b: Binder, e: u64) -> u64 fails { SqlError } {
+    b.step()?
+    if !b.has_agg(e) {
+        // Part of a group key, or a constant.
+        let r = b.row(e)?
+        for i in 0..b.plan.keys.len() { if b.plan.keys[i] == r { let ty = b.plan.row[r].ty; return column(mut b.plan.out, ty, i) } }
+        if b.plan.row[r].op is .Const { let n = b.plan.row[r]; return constant(mut b.plan.out, n.ty, n.k) }
+    }
+    match b.q.ast[e].clone() {
+        .Name(n) => {
+            if b.alias(n) is .Some(x) { b.open.push(n); let r = b.group(x)?; let _ = try b.open.pop(); return r }
+            fail SqlError { what: "${n} must be in GROUP BY or inside an aggregate" }
+        }
+        .Call { name, params, args } => {
+            let rows = b.plan.keys.len()
+            if !is_agg(name) {
+                let x = Vec.new<u64>()
+                for a in args { x.push(b.group(a)?) }
+                return apply(mut b.plan.out, name, x)?
+            }
+            let want: u64 = if name == "quantileexact" { 1 } else { 0 }
+            if params.len() != want { fail SqlError { what: "${name} takes ${want} parameters, not ${params.len()}" } }
+            let need: u64 = match name { "sumif" | "avgif" => 2, "count" => std.num.min(args.len(), 1), _ => 1 }
+            if args.len() != need { fail SqlError { what: "${name} takes ${need} arguments, not ${args.len()}" } }
+            let count = column(mut b.plan.out, .U, rows)
+            if need == 0 { return count }
+            if b.q.ast[args[0]].clone() is .Call { name: inner, params: _, args: of } {
+                if inner == "distinct" {
+                    if name != "count" || of.len() != 1 { fail SqlError { what: "DISTINCT only works as count(DISTINCT x)" } }
+                    let x = b.row(of[0])?
+                    return b.exact(.Uniq, x, 0.0)?
+                }
+            }
+            let x = b.row(args[0])?
+            match name {
+                "count" => count,
+                "sum" => b.sum(x),
+                "avg" => { let s = b.sum(x); apply(mut b.plan.out, "/", [s, count])? }
+                "min" => b.agg(.Min, x, 0.0),
+                "max" => b.agg(.Max, x, 0.0),
+                "uniqexact" => b.exact(.Uniq, x, 0.0)?,
+                "quantileexact" => {
+                    if !(params[0] >= 0.0 && params[0] <= 1.0) { fail SqlError { what: "the quantile must be between 0 and 1" } }
+                    b.exact(.Quantile, x, params[0])?
+                }
+                _ => {
+                    let c = if name == "countif" { x } else { b.row(args[1])? }
+                    let one = constant(mut b.plan.row, .U, 1)
+                    let hits = b.only(one, c)?
+                    let n = b.sum(hits)
+                    if name == "countif" { return n }
+                    let part = b.only(x, c)?
+                    let s = b.sum(part)
+                    if name == "sumif" { s } else { apply(mut b.plan.out, "/", [s, n])? }
+                }
+            }
+        }
+        _ => fail SqlError { what: "unsupported expression" },
+    }
+}
+
+priv fn Binder.exact(mut b: Binder, kind: AggKind, x: u64, p: f64) -> u64 fails { SqlError } {
+    if b.plan.row[x].ty is .F { fail SqlError { what: "uniqExact and quantileExact need whole numbers" } }
+    b.agg(kind, x, p)
+}
+
+/// `GROUP BY 1` and `ORDER BY 1` mean the first output column.
+priv fn Binder.position(b: Binder, e: u64) -> u64 fails { SqlError } {
+    if b.q.ast[e] is .Num(n) {
+        if n < 1 || n > b.q.select.len() { fail SqlError { what: "there is no output column ${n}" } }
+        return b.q.select[n - 1].0
+    }
+    e
+}
+
+/// The node for `n` mapped so that ascending order of the result is the wanted order of `n`.
+pub fn sort_key(mut v: Vec<Node>, n: u64, desc: bool) -> u64 {
+    if v[n].ty is .U && !desc { return n }
+    add_node(mut v, Node { op: if desc { .Down } else { .Up }, ty: .U, a: n, b: n, c: 0, k: 0 })
+}
+
+/// Splits `a AND b AND ...` into its parts.
+priv fn split_and(nodes: [Node], n: u64, mut out: Vec<u64>) {
+    if nodes[n].op is .And { split_and(nodes, nodes[n].a, mut out); split_and(nodes, nodes[n].b, mut out) } else { out.push(n) }
+}
+
+pub fn plan_sql(sql: str) -> Plan fails { SqlError } {
+    let q = parse_sql(sql)?
+    let plan = Plan { row: [], filters: [], grouped: q.group.len() > 0, keys: [], aggs: [], out: [], having: .None, select: [], order: [], limit: q.limit, offset: q.offset }
+    let b = Binder { q, plan, open: [], steps: 0 }
+    for (e, a) in b.q.select.clone() {
+        if a.len() > 0 && one_of(COLUMNS, a) {
+            let same = if b.q.ast[e] is .Name(n) { n == a } else { false }
+            if !same { fail SqlError { what: "the alias ${a} is also a column; pick another name" } }
+        }
+        if b.has_agg(e) { b.plan.grouped = true }
+    }
+    if b.q.having is .Some(_) { b.plan.grouped = true }
+    for (e, _) in b.q.order.clone() { if b.has_agg(e) { b.plan.grouped = true } }
+    if b.q.filter is .Some(f) {
+        let n = b.row(f)?
+        if b.plan.row[n].ty is .F { fail SqlError { what: "a condition must be a whole number, not a fraction" } }
+        let parts = Vec.new<u64>()
+        split_and(b.plan.row, n, mut parts)
+        b.plan.filters = parts
+    }
+    for g in b.q.group.clone() {
+        let e = b.position(g)?
+        let n = b.row(e)?
+        if b.plan.row[n].ty is .F { fail SqlError { what: "can't group by a fraction" } }
+        if !b.plan.keys.contains(n) { b.plan.keys.push(n) }
+    }
+    let grouped = b.plan.grouped
+    for (e, _) in b.q.select.clone() { let n = if grouped { b.group(e)? } else { b.row(e)? }; b.plan.select.push(n) }
+    if b.q.having is .Some(h) {
+        let n = b.group(h)?
+        if b.plan.out[n].ty is .F { fail SqlError { what: "a condition must be a whole number, not a fraction" } }
+        b.plan.having = .Some(n)
+    }
+    for (o, desc) in b.q.order.clone() {
+        let e = b.position(o)?
+        let n = if grouped { b.group(e)? } else { b.row(e)? }
+        b.plan.order.push((n, desc))
+    }
+    if !grouped { b.plan.out = b.plan.row.clone() }
+    for i in 0..b.plan.order.len() {
+        let (n, desc) = b.plan.order[i]
+        b.plan.order[i] = (sort_key(mut b.plan.out, n, desc), desc)
+    }
+    if !grouped { b.plan.row = b.plan.out.clone() }
+    b.plan
+}

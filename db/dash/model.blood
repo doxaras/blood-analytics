@@ -1,0 +1,192 @@
+namespace dash
+
+// What the dashboard knows. Background tasks fill it in, `paint` only reads it.
+
+/// One reading of the server's counters. They start again when the server does.
+@derive(Copy) pub struct Sample { at: u64, rows: u64, batches: u64, flushes: u64, duplicates: u64 }
+
+pub const KEEP_SAMPLES: u64 = 320
+pub const SAMPLE_NS: u64 = 250000000
+pub const BUCKETS: u64 = 60
+
+@derive(Copy) pub enum Panel { Range, Time, Country, Kind, User }
+pub const PANELS: [Panel; 5] = [.Range, .Time, .Country, .Kind, .User]
+pub const PANEL_NAMES: [str; 5] = ["newest row", "over time", "countries", "kinds + p99", "top users"]
+
+/// Time windows in ms, ending at the newest event. 0 means everything.
+pub const WINDOWS: [u64; 5] = [60000, 300000, 3600000, 86400000, 0]
+pub const WINDOW_NAMES: [str; 5] = ["last minute", "last 5 minutes", "last hour", "last day", "all time"]
+
+pub struct Model {
+    port: u16,
+    connected: bool,
+    samples: Vec<Sample>,
+    window: u64,
+    kind: Option<u64>,
+    paused: bool,
+    /// Event time range, rows in it, and the width of one time bucket, as of the last refresh.
+    first: u64, last: u64, step: u64,
+    /// The filters that the results below were computed with.
+    shown_window: u64, shown_kind: Option<u64>,
+    results: Vec<Vec<Vec<str>>>,
+    /// Recent round trips per panel, in ns.
+    times: Vec<Vec<u64>>,
+    error: str,
+    answer: Option<Answer>,
+    running: bool,
+}
+
+/// The result of a typed query: its first lines, or an error.
+pub struct Answer { sql: str, ok: bool, lines: Vec<Vec<str>>, rows: u64, ns: u64 }
+
+pub fn Model.of(port: u16) -> Model {
+    let m = Model {
+        port, connected: false, samples: [], window: 1, kind: .None, paused: false, first: 0, last: 0, step: 0,
+        shown_window: 1, shown_kind: .None, results: [], times: [], error: "", answer: .None, running: false,
+    }
+    for _ in PANELS { m.results.push([]); m.times.push([]) }
+    m
+}
+
+pub fn Model.sample(mut m: Model, s: Sample) {
+    // Any counter that went backwards means the server restarted, even if it still has its rows.
+    if m.samples.len() > 0 {
+        let old = m.samples[m.samples.len() - 1]
+        if s.rows < old.rows || s.batches < old.batches || s.flushes < old.flushes || s.duplicates < old.duplicates { m.samples.clear() }
+    }
+    m.samples.push(s)
+    if m.samples.len() > KEEP_SAMPLES { let _ = try m.samples.remove(0) }
+}
+
+/// Stored rows at time `at`, between samples by interpolation. None before the first sample.
+pub fn rows_at(s: Vec<Sample>, at: u64) -> Option<f64> {
+    let n = s.len()
+    if n == 0 || at < s[0].at { return .None }
+    let i = n - 1
+    while s[i].at > at { i = i - 1 }
+    if i == n - 1 { return .Some(s[i].rows.to_f64()) }
+    let (a, b) = (s[i], s[i + 1])
+    .Some(a.rows.to_f64() + (b.rows - a.rows).to_f64() * (at - a.at).to_f64() / (b.at - a.at).to_f64())
+}
+
+/// Rows per second in each of `n` equal steps that end at the newest sample.
+pub fn rates(s: Vec<Sample>, n: u64, span: u64) -> Vec<Option<f64>> {
+    let out = Vec.new<Option<f64>>()
+    if s.len() == 0 { for _ in 0..n { out.push(.None) }; return out }
+    let end = s[s.len() - 1].at
+    let w = span / n
+    for i in 0..n {
+        let back = (n - i) * w
+        if back > end { out.push(.None); continue }
+        let (a, b) = (rows_at(s, end - back), rows_at(s, end - back + w))
+        out.push(if a is .Some(x) && b is .Some(y) { .Some((y - x) * 1000000000.0 / w.to_f64()) } else { .None })
+    }
+    out
+}
+
+/// The newest sample and the one about `ns` before it.
+pub fn recent(s: Vec<Sample>, ns: u64) -> Option<(Sample, Sample)> {
+    if s.len() < 2 { return .None }
+    let b = s[s.len() - 1]
+    let i = s.len() - 2
+    while i > 0 && b.at - s[i].at < ns { i = i - 1 }
+    .Some((s[i], b))
+}
+
+/// The SQL of a panel. All but `Range` need the newest event time first.
+pub fn sql_of(m: Model, p: Panel) -> str {
+    let only = if m.kind is .Some(k) { " AND kind = ${k}" } else { "" }
+    let since = "WHERE ts > ${m.last.saturating_sub(m.step * BUCKETS)} AND ts <= ${m.last}${only}"
+    match p {
+        .Range => "SELECT min(ts), max(ts) FROM events",
+        .Time => "SELECT intDiv(${m.last} - ts, ${m.step}) AS b, count() FROM events ${since} GROUP BY b ORDER BY b",
+        .Country => "SELECT country, count() AS c FROM events ${since} GROUP BY country ORDER BY c DESC, country LIMIT 12",
+        .Kind => "SELECT kind, count() AS c, quantileExact(0.99)(dur) FROM events ${since} GROUP BY kind ORDER BY c DESC, kind LIMIT 12",
+        .User => "SELECT user, count() AS c FROM events ${since} GROUP BY user ORDER BY c DESC, user LIMIT 12",
+    }
+}
+
+/// Takes in the newest event time and sizes the buckets: 60 cover the window, or everything.
+pub fn Model.range(mut m: Model, first: u64, last: u64) {
+    m.first = first
+    m.last = last
+    // No rows yet.
+    if last == 0 { m.step = 0; return }
+    let w = WINDOWS[m.window]
+    let all = last - first + 1
+    m.step = std.num.max(if w == 0 { (all + BUCKETS - 1) / BUCKETS } else { w / BUCKETS }, 1)
+    // Times before 1970 don't exist.
+    if m.step * BUCKETS > last { m.step = last / BUCKETS }
+    m.step = std.num.max(m.step, 1)
+}
+
+/// Tab-separated lines as cells, at most `most` lines.
+pub fn cells(text: str, most: u64) -> Vec<Vec<str>> {
+    let out = Vec.new<Vec<str>>()
+    for l in text.split("\n") {
+        if out.len() == most { break }
+        if l.len() == 0 { continue }
+        let row = Vec.new<str>()
+        for c in l.split("\t") { row.push(c.clone()) }
+        out.push(move row)
+    }
+    out
+}
+
+// ---- Numbers ----
+
+/// 12345678 as 12,345,678.
+pub fn commas(n: u64) -> str {
+    let d = "${n}"
+    let o = ""
+    for i in 0..d.len() {
+        if i > 0 && (d.len() - i) % 3 == 0 { o.push(",") }
+        o.push(d[i..i + 1])
+    }
+    o
+}
+
+/// Three significant digits: 999, 1.23K, 45.6M.
+pub fn short(x: f64) -> str {
+    let units: [str; 5] = ["", "K", "M", "B", "T"]
+    let v = if x > 0.0 { x } else { 0.0 }
+    let u: u64 = 0
+    while v >= 999.5 && u < 4 { v = v / 1000.0; u = u + 1 }
+    if u == 0 { return "${(v + 0.5).to_u64()}" }
+    if v >= 99.95 { return "${(v + 0.5).to_u64()}${units[u]}" }
+    let digits: u64 = if v >= 9.995 { 10 } else { 100 }
+    let t = (v * digits.to_f64() + 0.5).to_u64()
+    let frac = t % digits
+    let pad = if digits == 100 && frac < 10 { "0" } else { "" }
+    "${t / digits}.${pad}${frac}${units[u]}"
+}
+
+/// The next 1, 2 or 5 times a power of ten, to label an axis with.
+pub fn nice(x: f64) -> f64 {
+    let p = 1.0
+    while p < 1.0e18 {
+        for k in [1.0f64, 2.0, 5.0] { if p * k >= x { return p * k } }
+        p = p * 10.0
+    }
+    p
+}
+
+/// A length of time in ms, in its largest whole unit.
+pub fn span(ms: u64) -> str {
+    if ms < 1000 { "${ms} ms" } else if ms < 120000 { tenths(ms, 1000, "s") } else if ms < 7200000 { tenths(ms, 60000, "min") }
+    else if ms < 172800000 { tenths(ms, 3600000, "h") } else { tenths(ms, 86400000, "days") }
+}
+priv fn tenths(ms: u64, unit: u64, name: str) -> str {
+    let t = (ms * 10 + unit / 2) / unit
+    if t % 10 == 0 { "${t / 10} ${name}" } else { "${t / 10}.${t % 10} ${name}" }
+}
+
+/// ns as ms with one decimal.
+pub fn millis(ns: u64) -> str { let t = (ns + 50000) / 100000; "${t / 10}.${t % 10}" }
+
+pub fn at_rank(v: Vec<u64>, p: f64) -> u64 {
+    if v.len() == 0 { return 0 }
+    let s = v.clone()
+    s.sort()
+    s[std.num.min((s.len().to_f64() * p).to_u64(), s.len() - 1)]
+}

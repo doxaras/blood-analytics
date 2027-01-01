@@ -1,0 +1,160 @@
+namespace server
+
+const INSERT: u32 = 1
+const QUERY: u32 = 2
+const STATS: u32 = 3
+const SQL: u32 = 4
+const ANALYTICS: u32 = 5
+/// Longest SQL text.
+const MAX_SQL: u64 = 65536
+const MAX_BODY: u64 = 8388608
+/// Requests waiting for a flush at the same time, each on its own thread. More get a 503.
+const WORKERS: u64 = 128
+
+priv layer Routes(): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Post, "/insert", INSERT, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(http.Method.Get, "/q/{n}", QUERY, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/query", SQL, http.BodyPlan.Worker { max_bytes: .Some(MAX_SQL) })?
+        b.add_with_plan(http.Method.Post, "/analytics", ANALYTICS, http.BodyPlan.Worker { max_bytes: .Some(MAX_SQL) })?
+        b.add_with_plan(http.Method.Get, "/stats", STATS, http.BodyPlan.Worker {})?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.status(meta.match_status))
+    }
+}
+
+/// Relative ranges like `last=7d` count back from the newest row, so one far in the future would
+/// move them all, and rows can't be deleted.
+const MAX_AHEAD_MS: u64 = 86400000
+
+priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>) -> http.Response needs { std.sys.Clock } {
+    let rows = engine.from_row_binary(req.body_bytes()) ?? return http.Response.text(400u16, "body must be whole RowBinary rows with ts before 2100\n")
+    let n = rows.kind.len()
+    if n == 0 { return http.Response.text(400u16, "no rows\n") }
+    let limit = (std.time.wall_ns() / 1000000).to_u64() + MAX_AHEAD_MS
+    for i in 0..n { if engine.u64_at(rows.ts, i) > limit { return http.Response.text(400u16, "ts is more than a day ahead of the server's clock\n") } }
+    let id: Option<engine.BatchId> = if req.header("Idempotency-Key") is .Some(k) { .Some(engine.BatchId.of(std.bytes.of_str(k))) } else { .None }
+    let done = std.sync.Channel.new<Reply>(1)
+    defer std.sync.Channel.release(move done)
+    match jobs.send(Job { rows, id, reply: done.sink() }) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            let Job { rows: _, id: _, reply } = move item
+            std.sync.Sink.release(move reply)
+            return http.Response.text(503u16, "shutting down\n")
+        }
+    }
+    match (try done.recv()) {
+        .Ok(Reply.Stored) => http.Response.text(200u16, "stored ${n}\n"),
+        .Ok(Reply.Duplicate) => http.Response.text(200u16, "duplicate\n"),
+        _ => http.Response.text(503u16, "not confirmed; retry with the same Idempotency-Key\n"),
+    }
+}
+
+priv fn respond(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> http.Response needs { std.tasks.Tasks } {
+    try { http.Response.text(200u16, query(live, q, text)?) } catch { QueryError { what } => http.Response.text(400u16, "${what}\n") }
+}
+
+priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>): http.WorkerHandler
+    needs { std.tasks.Tasks, std.sys.Clock }
+{
+    // Queries run one at a time. Limit how many wait, to keep most workers for inserts.
+    let queued: std.sync.Semaphore = std.sync.Semaphore.new(16)
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(match meta.route_id {
+            INSERT => insert(req, jobs),
+            QUERY => {
+                let q: Option<u64> = try std.num.parse_u64(req.param(0) ?? "")
+                match q {
+                    .Some(n) if n >= 1 && n <= 8 => {
+                        let r = queued.try_with_permit(1) { respond(live, n, "") }
+                        r ?? http.Response.text(503u16, "too many queries\n")
+                    }
+                    _ => http.Response.status(404u16),
+                }
+            }
+            SQL => {
+                let text = std.bytes.to_str(req.body_bytes()) ?? ""
+                let r = queued.try_with_permit(1) { respond(live, 0, text) }
+                r ?? http.Response.text(503u16, "too many queries\n")
+            }
+            ANALYTICS => {
+                let text = std.bytes.to_str(req.body_bytes()) ?? ""
+                let r = queued.try_with_permit(1) { respond(live, ANALYZE, text) }
+                r ?? http.Response.text(503u16, "too many queries\n")
+            }
+            _ => {
+                let s = std.sync.Shared.with_mutex(live, |mut l: Live| -> Stats { l.stats })
+                http.Response.text(200u16, "rows ${s.rows}\nbatches ${s.batches}\nflushes ${s.flushes}\nduplicates ${s.duplicates}\n")
+            }
+        })
+    }
+}
+
+priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
+    fails { std.sys.IoError, engine.DbError, http.WorkerLimitExceeded, http.RouteConflict }
+{
+    let lock = engine.lock_dir(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = engine.Db.open(dir, std.u64.MAX)?
+    let live = std.sync.Shared.new_mutex<Live>(Live.of(db)?)
+    defer std.sync.Shared.release_mutex_with(move live, |move l: Live| { l.close() })
+    let jobs = std.sync.Channel.new<Job>(WORKERS)
+    defer std.sync.Channel.close_drain(move jobs, |move j: Job| {
+        let Job { rows: _, id: _, reply } = move j
+        std.sync.Sink.release(move reply)
+    })
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: WORKERS }, workers: WORKERS })?
+    defer pool.release()
+    let watch = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { watch.close() ?? () }
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, config: http.Config { max_body: MAX_BODY }, max_conns: 1024 })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("server: ${db.rows()} rows, listening on 127.0.0.1:${srv.port()}")
+    // A task can only be given an owned value through a channel.
+    let hand = std.sync.Channel.new<engine.Db>(1)
+    defer std.sync.Channel.release(move hand)
+    let _ = hand.try_send(move db)
+    let todo = std.sync.Channel.new<engine.Seal>(1)
+    defer std.sync.Channel.release(move todo)
+    let done = std.sync.Channel.new<Option<engine.Packs>>(1)
+    defer std.sync.Channel.release(move done)
+    let broken = std.sync.Atomic.new<bool>(false)
+    provide { http.SseHub.None, Work(jobs, live) } {
+        scope {
+            let committer = fork { if hand.try_recv() is .Ok(mine) { commit_loop(move mine, jobs, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) } }
+            let sealer = fork { seal_loop(dir, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) }
+            let workers = fork { pool.run() }
+            // On every way out: let running requests finish, then the committer.
+            defer { pool.close(); workers.join_ok(); jobs.close(); committer.join_ok(); sealer.join_ok() }
+            provide { http.WorkerLane.FromPool(pool), Routes, http.Ticker.None, http.PipeLane.None } { srv.run_on_signals(watch)? }
+        }
+    }
+    if broken.load(std.sync.Ordering.Acquire) { fail engine.DbError { what: "stopped after a failed write; restart to recover" } }
+}
+
+priv fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks }
+    fails { std.sys.IoError, engine.DbError, http.WorkerLimitExceeded, http.RouteConflict, std.Malformed, std.Overflow }
+{
+    if a.len() == 3 && a[0] == "serve" { serve(a[1], std.num.parse_u64(a[2])?.to_u16())?; return }
+    if a.len() == 7 && a[0] == "load" {
+        load(std.num.parse_u64(a[1])?.to_u16(), a[2], std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?, std.num.parse_u64(a[5])?, std.num.parse_u64(a[6])?)?
+        return
+    }
+    if a.len() == 3 && a[0] == "feed" { feed(std.num.parse_u64(a[1])?.to_u16(), std.num.parse_u64(a[2])?)?; return }
+    if a.len() == 3 && a[0] == "check" { check(a[1], std.num.parse_u64(a[2])?)?; return }
+    std.sys.Stdio.eprintln("usage: server serve DIR PORT | load PORT PATH CLIENTS BATCH_ROWS FIRST_BATCH BATCHES | feed PORT ROWS_PER_SECOND | check DIR ROWS")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run(std.os.args())?; 0u8 } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("server: ${kind} on ${path}"); 1u8 },
+            engine.DbError { what } => { std.sys.Stdio.eprintln("server: ${what}"); 3u8 },
+            http.WorkerLimitExceeded { requested, limit } => { std.sys.Stdio.eprintln("server: ${requested} workers, limit ${limit}"); 1u8 },
+            std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("server: bad number"); 2u8 },
+            _ => { std.sys.Stdio.eprintln("server: route conflict"); 1u8 },
+        }
+    }
+}
