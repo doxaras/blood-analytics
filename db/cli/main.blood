@@ -133,6 +133,12 @@ priv fn story(dir: str, users: u64, days: u64) needs { std.os.Libc, std.sys.Fs }
     std.os.write_raw_all(1, "${n} events from ${users} users over ${days} days\n")?
 }
 
+/// The same journeys as `story` as RowBinary on stdout, straight from the generator, for another
+/// database to load.
+priv fn story_rows(users: u64, days: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.write_raw_all(1, engine.to_row_binary(engine.gen_journeys(users, days, 7)))?
+}
+
 /// Runs one analytics command over a database that no server has open. Rows still only in the log
 /// are packed first, so that the answer covers everything a server confirmed.
 priv fn analytics(dir: str, command: str) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs }
@@ -166,12 +172,13 @@ priv fn bench(t: engine.Table, runs: u64, dir: str) needs { std.os.Libc, std.tas
 
 priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.Overflow, std.sys.IoError, engine.DbError, engine.AnalyticsError } {
     if a.len() == 4 && a[0] == "story" { story(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?)?; return }
+    if a.len() == 3 && a[0] == "story-rows" { story_rows(std.num.parse_u64(a[1])?, std.num.parse_u64(a[2])?)?; return }
     if a.len() == 2 && a[0] == "verify" { verify(a[1])?; return }
     if a.len() == 5 && a[0] == "ingest" { ingest(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?)?; return }
     if a.len() == 3 && a[0] == "gen" { gen(a[1], std.num.parse_u64(a[2])?)?; return }
     if a.len() == 2 && a[0] == "rowbinary" { rowbinary(std.num.parse_u64(a[1])?)?; return }
     if a.len() == 3 && a[0] == "pack" { pack(a[1], a[2])?; return }
-    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE | story DIR USERS DAYS | analytics DIR COMMAND\n")?; return }
+    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE | story DIR USERS DAYS | story-rows USERS DAYS | analytics DIR COMMAND\n")?; return }
     if a[0] == "analytics" { analytics(a[1], a[2])?; return }
     let data = std.os.mmap_ro("${a[1]}/data.pak")?
     defer { let _ = try std.ReadMap.close(move data) }

@@ -83,8 +83,30 @@ A condition is `did EVENT [>= N] [in Nd]` or `spent >= N [in Nd]`, combined with
 Memory grows with the rows an analysis reads, up to about 2 GB here (roughly 80 bytes a row).
 
 **Checked** against a second, deliberately naive implementation on journeys spanning several blocks (funnels by trying
-every possible start, distinct counts with sets) and against small cases worked out by hand. These are not compared with
-ClickHouse.
+every possible start, distinct counts with sets) and against small cases worked out by hand.
+
+### Against ClickHouse
+
+**ClickHouse 26.12.13.5 is faster at every one of these, 2 to 9 times.** The same 25.4M events from 2M users in both,
+each question written as ClickHouse SQL, both asked over HTTP, median ms of 5 runs on an Apple M4 Pro. All answers
+matched, including 20,000 users over 60 days.
+
+| | Blood | ClickHouse, sorted by time | ClickHouse, sorted by user |
+|---|---|---|---|
+| Report by month | 510 | 100 | 80 |
+| Funnel, 3 steps | 259 | 96 | 80 |
+| Funnel on a segment | 466 | 103 | 86 |
+| Retention | 464 | 84 | 77 |
+| Sessions | 1,236 | 672 | 577 |
+| Paths, top 8 | 1,223 | 500 | 408 |
+| RFM | 153 | 67 | 61 |
+| Segment count | 453 | 60 | 54 |
+
+Every Blood analysis copies the rows it reads into per-user lists and sorts them, even where a plain aggregation would
+do, and the table is not stored in user order. On 228,000 events Blood is as fast or faster (1 to 6 ms), where start-up
+costs dominate. The funnel's median time to finish is not compared: `windowFunnel` does not give it.
+
+Run it with `sh setup.sh --with-clickhouse && python3 -I bench/analytics.py`.
 
 ## Engine benchmarks
 
