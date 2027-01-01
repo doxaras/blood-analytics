@@ -324,3 +324,219 @@ priv fn sealed_and_reopened(c: Chunk) -> bool needs { std.sys.Fs } fails { std.s
     db.seal()?
     same_rows(Db.read_all(Db.open("d", std.u64.MAX)?)?, c)
 }
+
+// ---- Properties ----
+
+const WORDS: [str; 6] = ["", "ios", "android", "5.2.0", "καλοκαίρι 2026", "web"]
+
+/// Batch `k` of a database with two properties. Every batch brings a text nobody used before.
+priv fn mixed(k: u64) -> Batch {
+    let b = Batch { rows: rows(k * STEP, k * STEP + STEP), texts: Vec.new<Map<str, u32>>() }
+    for p in 0..2u64 {
+        let m = no_texts()
+        let ids = std.bytes.Bytes.new()
+        for i in 0..STEP {
+            let s = if i == 3 { "batch ${k} of ${p}" } else { WORDS[mix64(k * 100 + i * 10 + p) % 6].clone() }
+            let fresh = m.len().to_u32()
+            if !m.contains_str(s) { m.insert(s.clone(), fresh) }
+            ids.push_u32_le(m.lookup_str(s) ?? 0)
+        }
+        b.rows.props.push(ids)
+        b.texts.push(m)
+    }
+    b
+}
+
+/// The rows of batches `0..n` with their texts spelled out.
+priv fn spelled(b: Batch) -> std.bytes.Bytes { write_rows(b) }
+
+priv fn stored(db: Db) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    write_rows(Batch { rows: Db.read_all(db)?, texts: db.dict.texts.clone() })
+}
+
+priv fn expected(n: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for k in 0..n { o.push_bytes(spelled(mixed(k))) }
+    o
+}
+
+priv fn add_mixed(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    let c = Db.take(mut db, mixed(Db.rows(db) / STEP)) ?? fail DbError { what: "too many texts" }
+    db.append(c)?
+}
+
+priv fn mixed_ok(acked: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db = Db.open(DIR, SEAL)?
+        let n = Db.rows(db)
+        if db.dict.names.len() != 2 || n < acked || n > acked + STEP || n % STEP != 0 { return false }
+        if stored(db)?.view_of() != expected(n / STEP).view_of() { return false }
+        add_mixed(mut db)?
+        db.seal()?
+        let again = Db.open(DIR, SEAL)?
+        Db.rows(again) == n + STEP && stored(again)?.view_of() == expected(n / STEP + 1).view_of()
+    } catch { DbError { .. } => false, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+/// Batches with new texts, arriving between the steps of every seal.
+priv fn work_mixed(n: u64, acked: std.sync.Shared<std.sync.Mutex<u64>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let db = Db.open(DIR, 1000)?
+        for _ in 0..n {
+            for step in 0..4u64 {
+                add_mixed(mut db)?
+                let have = Db.rows(db)
+                std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = have })
+                if step == 1 {
+                    let s = Db.start_seal(mut db)?
+                    let files = write_packs(DIR, s, encode(sort_rows(s.rows), s.at.data_len))?
+                    add_mixed(mut db)?
+                    let more = Db.rows(db)
+                    std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = more })
+                    publish(DIR, s, files)?
+                    Db.finish_seal(mut db, files)
+                }
+            }
+        }
+    } catch { DbError { what } => fail as_io(DbError { what }), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+priv layer WithTexts(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    let acked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn setup() fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = 0 })
+        try { create(DIR, ["platform", "version"])? } catch { DbError { what } => fail as_io(DbError { what }), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+    }
+    fn run() fails { std.sys.IoError } { work_mixed(2, acked)? }
+    fn verify() -> bool fails { std.sys.IoError } { mixed_ok(get(acked))? }
+}
+
+test "power loss never separates rows from the texts of their properties" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, WithTexts } { std.sim.sim_fs_cut_sweep()? }
+    assert s.baseline()
+    assert s.first_bad() == (0u64, false)
+    assert s.passed() && s.edges() > 40
+}
+
+test "a failed write with new texts loses nothing acknowledged" {
+    for at in 1..60u64 { provide { std.sim.SimDisk, std.sys.SimFs } {
+        let acked = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move acked)
+        create(DIR, ["platform", "version"])?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+        let _ = try work_mixed(2, acked)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert mixed_ok(get(acked))?
+    } }
+}
+
+test "properties: names, limits, damage" {
+    assert bad_names(["platform", "app_version"]) is .None
+    for bad in ["", "Platform", "9lives", "a-b", "country", "where", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] { assert bad_names([bad.clone()]) is .Some(_) }
+    assert bad_names(["a", "a"]) is .Some(_)
+    // Rows survive a round trip through the wire format, and broken ones are refused.
+    let wire = spelled(mixed(4))
+    let back = read_rows(wire, 2)?
+    assert spelled(back).view_of() == wire.view_of()
+    let words = Batch { rows: rows(0, 1), texts: [no_texts()] }
+    words.texts[0].insert("(none)", 1)
+    words.rows.props = [std.bytes.Bytes.new()]
+    words.rows.props[0].push_u32_le(1)
+    assert !(try read_rows(write_rows(words), 1)).is_ok()
+    // Cutting it anywhere but between two rows is noticed.
+    let whole_rows: u64 = 0
+    for cut in 1..wire.len() { if (try read_rows(wire.view_of()[0..cut], 2)).is_ok() { whole_rows = whole_rows + 1 } }
+    assert whole_rows == STEP - 1
+    provide { std.sys.MemFs } {
+        create(DIR, ["platform", "version"])?
+        assert try { create(DIR, ["other"])?; false } catch { DbError { .. } => true, std.sys.IoError { .. } => false }
+        let db = Db.open(DIR, 1000)?
+        for _ in 0..3u64 { add_mixed(mut db)? }
+        // Rows that only a log holds count as a database too, even without the manifest.
+        let manifest = std.sys.Fs.read("/db/MANIFEST")?
+        std.sys.Fs.remove("/db/MANIFEST")?
+        assert try { create(DIR, ["other"])?; false } catch { DbError { .. } => true, std.sys.IoError { .. } => false }
+        std.sys.Fs.write("/db/MANIFEST", manifest)?
+        // Rows without properties get empty ones.
+        db.append(rows(21, 28))?
+        assert read_rows(stored(db)?, 2)?.texts[0].len() == db.dict.texts[0].len()
+        db.seal()?
+        let good = std.sys.Fs.read("/db/dict.pak")?
+        let bad = good.clone()
+        bad[3] = bad[3] ^ 1
+        std.sys.Fs.write("/db/dict.pak", bad)?
+        assert open_fails()?
+        std.sys.Fs.write("/db/dict.pak", good)?
+        assert !open_fails()?
+        // Too many texts are refused as a whole.
+        let many = Batch { rows: rows(0, 1), texts: [no_texts(), no_texts()] }
+        many.rows = with_props(many.rows, 2)
+        for i in 1..MAX_TEXTS { many.texts[1].insert("v${i}", i.to_u32()) }
+        let before = db.dict.size()
+        assert db.take(many) is .None && db.dict.size() == before && db.unlogged.len() == 0
+    }
+}
+
+priv fn create_mixed() needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { create(DIR, ["platform", "version"])? } catch { DbError { what } => fail as_io(DbError { what }), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+/// Creating a database either happens or can be done again, and never yields one without its properties.
+priv layer CreatingWithTexts(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { }
+    fn run() fails { std.sys.IoError } { create_mixed()? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !std.sys.Fs.exists("/db/MANIFEST")? { create_mixed()? }
+        mixed_ok(0)?
+    }
+}
+
+test "power loss while creating a database with properties" {
+    let s = provide { std.sim.SimDisk, std.sys.SimFs, CreatingWithTexts } { std.sim.sim_fs_cut_sweep()? }
+    assert s.baseline()
+    assert s.first_bad() == (0u64, false)
+    assert s.passed()
+}
+
+test "a kill, then a power loss during or after recovery, keeps rows and texts together" {
+    let checks: u64 = 0
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let acked = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move acked)
+        for k in 1..200u64 {
+            let finished = false
+            for j in 0..12u64 { for seed in 0..2u64 {
+                let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+                std.sync.Shared.with_mutex<u64, ()>(acked, |mut m: u64| { m = 0 })
+                provide { StrictNames } {
+                    create(DIR, ["platform", "version"])?
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: k, before: false })?
+                    if (try work_mixed(1, acked)).is_ok() { finished = true }
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: j, before: true })?
+                    let _ = try work_mixed(0, acked)
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                assert mixed_ok(get(acked))?
+                checks = checks + 1
+            } }
+            if finished { break }
+        }
+    }
+    assert checks > 300
+}
+
+test "the first texts may come after the first seal and the first IDs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, StrictNames } {
+        create(DIR, ["platform", "version"])?
+        let db = Db.open(DIR, 1000)?
+        db.append_ids(rows(0, STEP), [id(1)])?
+        db.seal()?
+        assert !std.sys.Fs.exists("/db/dict.pak")?
+        // StrictNames objects if the manifest could reach the disk before the new file's name.
+        add_mixed(mut db)?
+        db.seal()?
+        assert std.sys.Fs.exists("/db/dict.pak")?
+        let again = Db.open(DIR, 1000)?
+        assert stored(again)?.view_of() == stored(db)?.view_of() && Db.rows(again) == STEP * 2
+    }
+}

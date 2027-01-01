@@ -1,11 +1,12 @@
-"""python3 -I bench/analytics.py [USERS] [DAYS] [RUNS] [spread]: the product analytics against ClickHouse, on the
+"""python3 -I bench/analytics.py [USERS] [DAYS] [RUNS] [spread] [mobile]: the product analytics against ClickHouse, on the
 same made-up journeys, both asked over HTTP. ClickHouse gets every question in several formulations on four table
 layouts, and its fastest one counts. Every number must match before the times mean anything. With `spread`, user
-numbers are all over the u32 range instead of 0, 1, 2, ... Needs `sh setup.sh --with-clickhouse`."""
+numbers are all over the u32 range instead of 0, 1, 2, ... With `mobile`, events have a platform, an app version and
+a campaign, and the questions are about those. Needs `sh setup.sh --with-clickhouse`."""
 import datetime, os, shutil, statistics as st, subprocess, sys, time, urllib.parse, urllib.request
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 R = os.getcwd(); D = f"{R}/.data/analytics"; BP, CP = 18125, 18126
-SPREAD = ["spread"] if "spread" in sys.argv else []; sys.argv = [x for x in sys.argv if x != "spread"]
+HOW = [x for x in ("spread", "mobile") if x in sys.argv]; sys.argv = [x for x in sys.argv if x not in HOW]; MOBILE = "mobile" in HOW
 users, days, runs = (int(x) for x in (sys.argv[1:] + ["2000000", "90", "5"][len(sys.argv) - 1:]))
 DAY = 86400000; NAMES = ["view", "search", "click", "cart", "signup", "checkout", "purchase", "refund"]
 
@@ -133,6 +134,41 @@ def segment(t, now):
 
 QUESTIONS = [("report by month", report), ("funnel, 3 steps", funnel), ("funnel on a segment", funnel_segment), ("retention", retention),
              ("sessions", sessions), ("paths", paths), ("rfm", rfm), ("segment", segment)]
+
+# ---- The same about properties ----
+
+def rows_where(t, cond): return f"(SELECT * FROM {t} WHERE {cond})"
+def split_report(prop):
+    def q(t, now):
+        def sql(d, di): return f"""SELECT {prop} AS p, count(), {d}(user), {di}(user, kind = 6), sumIf(price, kind = 6)
+            FROM {t} GROUP BY p WITH TOTALS ORDER BY p"""
+        return (f"report events,users,buyers,revenue by {prop}", {"uniqExact": sql("uniqExact", "uniqExactIf"), "groupBitmap": sql("groupBitmap", "groupBitmapIf")},
+                # Blood sorts "(none)" before digits and letters, as "" does.
+                lambda r: [[x[0] or "(none)"] + x[1:] for x in r[:-1]] + [["total"] + r[-1][-4:]], lambda b: b[1:])
+    return q
+def filtered(question, prop, text, *more):
+    def q(t, now):
+        cmd, sqls, shape, part = question(rows_where(t, f"{prop} = '{text}'"), now)
+        return (f'{cmd} {prop}="{text}"', sqls, shape, part)
+    return q
+def funnel_campaign(t, now):
+    came = f"(SELECT user FROM {t} WHERE kind = 4 AND campaign = 'summer sale')"
+    return ('funnel view>cart>purchase within=1d where did signup with campaign="summer sale"',
+            both({"semi-join": funnel_sql(f"{t} WHERE kind IN (0, 3, 6) AND user IN {came}"),
+                  "having": funnel_sql(f"{t} WHERE kind IN (0, 3, 4, 6)", "HAVING countIf(kind = 4 AND campaign = 'summer sale') > 0")}), funnel_out, funnel_in)
+def retention_platform(t, now):
+    start = int(ch(f"SELECT min({WEEK}) FROM {t}")); newest = ((now - 1) // DAY + 3) // 7
+    bit = ", ".join(f"countIf(bitTest(ws, c + {l}))" for l in range(1, 7))
+    sql = f"""SELECT p, c, count(), {bit} FROM (SELECT argMinIf(platform, ts, kind = 4) AS p, intDiv(intDiv(minIf(ts, kind = 4), {DAY}) + 3, 7) - {start} AS c,
+        groupBitOr(bitShiftLeft(toUInt64(1), {WEEK} - {start})) AS ws FROM {t} GROUP BY user HAVING countIf(kind = 4) > 0) GROUP BY p, c ORDER BY p, c"""
+    def shape(r): return [[p, date((int(c) + start) * 7 - 3), n] + ["-" if int(c) + start + l > newest else pct(int(x), int(n)) for l, x in enumerate(back, 1)] for p, c, n, *back in r]
+    return ("retention period=week periods=6 first=signup by platform", both({"bit masks": sql}), shape, lambda b: b[1:])
+if MOBILE:
+    QUESTIONS = [("by platform", split_report("platform")), ("by app version", split_report("app_version")),
+                 ("iOS report by month", filtered(report, "platform", "ios")), ("iOS funnel", filtered(funnel, "platform", "ios")),
+                 ("funnel for a campaign", funnel_campaign), ("retention by platform", retention_platform),
+                 ("sessions on Android", filtered(sessions, "platform", "android"))]
+PROPS = ", platform LowCardinality(String), app_version LowCardinality(String), campaign LowCardinality(String)" if MOBILE else ""
 TABLES = [("events", "ORDER BY ts"), ("events_by_user", "ORDER BY (user, ts)"),
           # ClickHouse aggregates such partitions independently, as Blood does its own.
           ("events_partitioned", "PARTITION BY intHash32(user) % 16 ORDER BY (user, ts)"),
@@ -146,7 +182,7 @@ def wait(port, path, server):
     sys.exit(f"nothing on port {port}")
 
 shutil.rmtree(D, ignore_errors=True); os.makedirs(D + "/ch")
-print(subprocess.run(["out/engine", "story", D + "/blood", str(users), str(days), *SPREAD], capture_output=True, text=True, check=True).stdout.strip())
+print(subprocess.run(["out/engine", "story", D + "/blood", str(users), str(days), *HOW], capture_output=True, text=True, check=True).stdout.strip())
 open(D + "/ch.xml", "w").write(f"""<clickhouse><logger><level>warning</level><console>1</console></logger><listen_host>127.0.0.1</listen_host><http_port>{CP}</http_port>
 <path>{D}/ch/</path><mark_cache_size>536870912</mark_cache_size><profiles><default/></profiles><quotas><default/></quotas>
 <users><default><password></password><networks><ip>127.0.0.1</ip></networks><profile>default</profile><quota>default</quota></default></users></clickhouse>""")
@@ -157,9 +193,9 @@ try:
     servers.append(subprocess.Popen(["out/server", "serve", D + "/blood", str(BP)], stderr=open(D + "/blood.log", "w")))
     wait(BP, "/stats", servers[1])
     for table, order in TABLES:
-        ch(f"CREATE TABLE {table} (ts UInt64, user UInt32, kind UInt8, country UInt8, dur UInt32, price UInt32) ENGINE = MergeTree {order}")
+        ch(f"CREATE TABLE {table} (ts UInt64, user UInt32, kind UInt8, country UInt8, dur UInt32, price UInt32{PROPS}) ENGINE = MergeTree {order}")
     # The rows come from the generator, not from Blood's files, so a storage bug would show as a wrong answer.
-    gen = subprocess.Popen(["out/engine", "story-rows", str(users), str(days), *SPREAD], stdout=subprocess.PIPE)
+    gen = subprocess.Popen(["out/engine", "story-rows", str(users), str(days), *HOW], stdout=subprocess.PIPE)
     data = gen.stdout.read(); assert gen.wait() == 0
     post(CP, "/", data, query="INSERT INTO events FORMAT RowBinary"); del data
     for table, _ in TABLES[1:]: ch(f"INSERT INTO {table} SELECT * FROM events")

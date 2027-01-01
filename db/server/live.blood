@@ -14,6 +14,11 @@ pub struct Live {
     sealed: std.sync.Shared<std.sync.Mutex<Sealed>>,
     /// Rows not in `sealed` yet. While a seal runs, the first of two segments is the one being sealed.
     segs: Vec<Segment>,
+    /// The texts that the properties refer to. Copying them for each query would be slow, so queries share
+    /// this, one at a time. The committer doesn't touch it, as it would have to wait: it leaves new
+    /// texts in `fresh`, as they are stored on disk, and the next query adds them.
+    dict: std.sync.Shared<std.sync.Mutex<engine.Dict>>,
+    fresh: std.bytes.Bytes,
     stats: Stats,
 }
 
@@ -26,9 +31,9 @@ priv fn Segment.of(number: u64, rest: engine.Chunk) -> Segment { Segment { numbe
 priv fn no_blocks() -> engine.Packed { engine.Packed { data: std.bytes.Bytes.new(), index: std.bytes.Bytes.new() } }
 
 /// Adds the blocks of `p` after those of `to`.
-priv fn add_blocks(mut to: engine.Packed, p: engine.Packed) {
+priv fn add_blocks(mut to: engine.Packed, p: engine.Packed, props: u64) {
     let index = p.index.clone()
-    engine.shift_offsets(mut index, to.data.len())
+    engine.shift_offsets(mut index, to.data.len(), props)
     to.index.push_bytes(index)
     to.data.push_bytes(p.data)
 }
@@ -41,16 +46,16 @@ priv fn pack(rows: engine.Chunk) -> engine.Packed needs { std.tasks.Tasks } {
     while at < n { starts.push(at); at = at + engine.BLOCK }
     let out = no_blocks()
     for p in std.tasks.par_map(starts, { s => engine.encode(engine.sort_rows(engine.slice_rows(rows, s, std.num.min(s + engine.BLOCK, n))), 0) }) {
-        add_blocks(mut out, p)
+        add_blocks(mut out, p, rows.props.len())
     }
     out
 }
 
 @derive(Copy) pub struct Stats { rows: u64, batches: u64, flushes: u64, duplicates: u64 }
 
-pub enum Reply { Stored, Duplicate, Failed }
+pub enum Reply { Stored, Duplicate, TooManyTexts, Failed }
 
-pub struct Job { rows: engine.Chunk, id: Option<engine.BatchId>, reply: std.sync.Sink<Reply> }
+pub struct Job { rows: engine.Batch, id: Option<engine.BatchId>, reply: std.sync.Sink<Reply> }
 
 /// `index_len` says whether anything is sealed: blocks whose columns are all constant take no data.
 priv fn load_sealed(dir: str, data_len: u64, index_len: u64) -> Sealed needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -71,13 +76,15 @@ priv fn close_sealed(move s: std.sync.Shared<std.sync.Mutex<Sealed>>) {
 
 pub fn Live.of(db: engine.Db) -> Live needs { std.sys.Fs } fails { std.sys.IoError } {
     Live {
-        sealed: std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs.data_len, db.packs.index_len)?), segs: [Segment.of(db.epoch, db.mem)],
+        sealed: std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs.data_len, db.packs.index_len)?), segs: [Segment.of(db.epoch, db.mem)], 
+        dict: std.sync.Shared.new_mutex<engine.Dict>(db.dict.clone()), fresh: std.bytes.Bytes.new(),
         stats: Stats { rows: db.rows(), batches: 0, flushes: 0, duplicates: 0 },
     }
 }
 
 pub fn Live.close(move l: Live) {
-    let Live { sealed, segs: _, stats: _ } = move l
+    let Live { sealed, segs: _, dict, fresh: _, stats: _ } = move l
+    std.sync.Shared.release_mutex(move dict)
     close_sealed(move sealed)
 }
 
@@ -105,7 +112,7 @@ priv fn seal(dir: str, s: engine.Seal, live: std.sync.Shared<std.sync.Mutex<Live
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError }
 {
     let p = pack(engine.sort_rows(s.rows))
-    engine.shift_offsets(mut p.index, s.at.data_len)
+    engine.shift_offsets(mut p.index, s.at.data_len, s.names.len())
     let files = engine.write_packs(dir, s, p)?
     engine.publish(dir, s, files)?
     let new = std.sync.Shared.new_mutex(load_sealed(dir, files.data_len, files.index_len)?)
@@ -139,11 +146,15 @@ pub fn commit_loop(move db: engine.Db, jobs: std.sync.Channel<Job>, todo: std.sy
                 .None => break,
                 .Some(job) => {
                     let Job { rows: r, id, reply } = move job
-                    let repeat = if id is .Some(x) { db.seen(x) || !here.insert(x) } else { false }
-                    if repeat { repeats.push_linear(move reply) } else {
-                        if id is .Some(x) { ids.push(x) }
-                        engine.add_rows(mut rows, r)
+                    let repeat = if id is .Some(x) { db.seen(x) || here.contains(x) } else { false }
+                    if repeat { repeats.push_linear(move reply) } else if db.take(r) is .Some(c) {
+                        if id is .Some(x) { ids.push(x); let _ = here.insert(x) }
+                        engine.add_rows(mut rows, c)
                         fresh.push_linear(move reply)
+                    } else {
+                        // Nothing of it is kept, not even its ID, so it can be corrected and sent again.
+                        let _ = reply.try_send(Reply.TooManyTexts)
+                        std.sync.Sink.release(move reply)
                     }
                 }
             }
@@ -182,12 +193,14 @@ priv fn store(mut db: engine.Db, rows: engine.Chunk, ids: Vec<engine.BatchId>, l
     needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError }
 {
     let flushes: u64 = if batches > 0 { 1 } else { 0 }
+    let texts = db.unlogged.clone()
     db.append_ids(rows, ids)?
     std.sync.Shared.with_mutex(live, |mut l: Live| {
         l.stats = Stats {
             rows: db.rows(), batches: l.stats.batches + batches, flushes: l.stats.flushes + flushes,
             duplicates: l.stats.duplicates + repeats,
         }
+        l.fresh.push_bytes(texts)
         let last = l.segs.len() - 1
         engine.add_rows(mut l.segs[last].rest, rows)
     })
@@ -202,36 +215,48 @@ pub const ANALYZE: u64 = 255
 /// Answers over every row durable at this moment: hand-written query `q`, or `text` as SQL if `q` is
 /// 0, or as an analytics command if it is `ANALYZE`.
 pub fn query(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> str needs { std.tasks.Tasks } fails { QueryError } {
-    let (sealed, segs) = std.sync.Shared.with_mutex(live, |mut l: Live| -> (std.sync.Shared<std.sync.Mutex<Sealed>>, Vec<Segment>) { (l.sealed.share(), l.segs.clone()) })
+    let dict = std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Mutex<engine.Dict>> { l.dict.share() })
+    defer std.sync.Shared.release_mutex(move dict)
+    let (ok, out) = std.sync.Shared.with_mutex(dict, |mut d: engine.Dict| -> (bool, str) { look(live, mut d, q, text) })
+    if !ok { fail QueryError { what: out } }
+    out
+}
+
+/// `query` once it is its turn: whether it worked, and the answer or the reason.
+priv fn look(live: std.sync.Shared<std.sync.Mutex<Live>>, mut dict: engine.Dict, q: u64, text: str) -> (bool, str) needs { std.tasks.Tasks } {
+    // The rows and the texts they need have to be taken in one step.
+    let (sealed, segs, fresh) = std.sync.Shared.with_mutex(live, |mut l: Live| -> (std.sync.Shared<std.sync.Mutex<Sealed>>, Vec<Segment>, std.bytes.Bytes) {
+        (l.sealed.share(), l.segs.clone(), std.mem.replace(mut l.fresh, std.bytes.Bytes.new()))
+    })
+    let _ = engine.load_texts(mut dict, fresh)
+    let props = dict.names.len()
     defer close_sealed(move sealed)
     let tail = no_blocks()
     for g in segs {
         let had = g.pack.index.len()
         let n = g.rest.kind.len()
         let full = n - n % engine.BLOCK
-        add_blocks(mut tail, g.pack)
+        add_blocks(mut tail, g.pack, props)
         if full > 0 {
             let p = pack(engine.slice_rows(g.rest, 0, full))
-            add_blocks(mut tail, p)
+            add_blocks(mut tail, p, props)
             // Keep the packed blocks, unless the segment is gone or another query was faster.
             std.sync.Shared.with_mutex(live, |mut l: Live| { for i in 0..l.segs.len() {
                 if l.segs[i].number == g.number && l.segs[i].pack.index.len() == had {
-                    add_blocks(mut l.segs[i].pack, p)
+                    add_blocks(mut l.segs[i].pack, p, props)
                     l.segs[i].rest = engine.slice_rows(l.segs[i].rest, full, l.segs[i].rest.kind.len())
                 }
             } })
         }
-        if full < n { add_blocks(mut tail, pack(engine.slice_rows(g.rest, full, n))) }
+        if full < n { add_blocks(mut tail, pack(engine.slice_rows(g.rest, full, n)), props) }
     }
-    let (ok, out) = std.sync.Shared.with_mutex(sealed, |mut s: Sealed| -> (bool, str) {
+    std.sync.Shared.with_mutex(sealed, |mut s: Sealed| -> (bool, str) {
         let index = std.bytes.Bytes.with_capacity(s.index.len() + tail.index.len())
         index.push_bytes(s.index)
         index.push_bytes(tail.index)
-        let t = engine.table_with_tail(s.map.view_of(), index, s.index.len() / engine.ENTRY, tail.data)
-        if q == ANALYZE { return try { (true, engine.run_analytics(t, text)?) } catch { engine.AnalyticsError { what } => (false, what) } }
+        let t = engine.table_with_props(s.map.view_of(), index, s.index.len() / engine.entry_len(props), tail.data, props)
+        if q == ANALYZE { return try { (true, engine.run_analytics_with(t, dict, text)?) } catch { engine.AnalyticsError { what } => (false, what) } }
         if q > 0 { return (true, engine.answer(t, q)) }
         try { (true, engine.run_sql(t, text)?) } catch { engine.SqlError { what } => (false, what) }
     })
-    if !ok { fail QueryError { what: out } }
-    out
 }

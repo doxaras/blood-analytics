@@ -1,0 +1,183 @@
+namespace engine
+
+// Properties: text columns that a database is created with, such as platform or app_version, besides
+// the six that every event has. Rows hold a number per property and a dictionary holds the texts.
+// Number 0 is the empty text, which stands for "not given".
+//
+// A new text is logged in the same record as the first rows that use it, so that a crash can't leave
+// numbers without meaning; see db.blood.
+
+pub const MAX_PROPS: u64 = 16
+/// Longest text, in bytes.
+pub const MAX_TEXT: u64 = 200
+/// Different texts per property, the empty one included. A property is for grouping and filtering;
+/// one with more values than this is an identifier and would only bloat the dictionary.
+pub const MAX_TEXTS: u64 = 65536
+
+/// The texts of each property, in the order of their numbers: a map's keys keep that order.
+pub struct Dict { names: Vec<str>, texts: Vec<Map<str, u32>> }
+
+pub fn Dict.new(names: Vec<str>) -> Dict {
+    let d = Dict { names: names.clone(), texts: Vec.new<Map<str, u32>>() }
+    for _ in names { d.texts.push(no_texts()) }
+    d
+}
+
+priv fn no_texts() -> Map<str, u32> {
+    let m = Map.new<str, u32>()
+    m.insert("", 0)
+    m
+}
+
+/// How many texts there are in all: it only changes when some are added.
+pub fn Dict.size(d: Dict) -> u64 { let n: u64 = 0; for m in d.texts { n = n + m.len() }; n }
+
+/// The property called `name`.
+pub fn Dict.find(d: Dict, name: str) -> Option<u64> {
+    for i in 0..d.names.len() { if d.names[i] == name { return .Some(i) } }
+    .None
+}
+
+const TAKEN: [str; 24] = [
+    "ts", "user", "dur", "price", "from", "to", "last", "country", "kind", "within", "period", "periods", "first", "return",
+    "gap", "top", "by", "where", "compare", "hour", "day", "week", "month", "weekday",
+]
+
+/// Why these can't be the names of a database's properties, if they can't.
+pub fn bad_names(names: [str]) -> Option<str> {
+    if names.len() > MAX_PROPS { return .Some("at most ${MAX_PROPS} properties") }
+    for i in 0..names.len() {
+        let b: [u8] = names[i]
+        let ok = b.len() > 0 && b.len() <= 32 && b[0] >= 97
+        for x in b { ok = ok && (x >= 97 && x <= 122 || x >= 48 && x <= 57 || x == 95) }
+        if !ok { return .Some("'${names[i]}' is not a property name: use a-z, 0-9 and _, starting with a letter, up to 32") }
+        for t in TAKEN { if t == names[i] { return .Some("'${t}' already means something else") } }
+        for j in 0..i { if names[j] == names[i] { return .Some("'${names[i]}' is there twice") } }
+    }
+    .None
+}
+
+// ---- Rows with texts ----
+
+/// Rows whose property numbers refer to their own `texts`, until the database gives them its own.
+pub struct Batch { rows: Chunk, texts: Vec<Map<str, u32>> }
+
+/// A batch without properties.
+pub fn Batch.plain(rows: Chunk) -> Batch { Batch { rows: rows.clone(), texts: Vec.new<Map<str, u32>>() } }
+
+@derive(Show) pub struct BadRows { what: str }
+
+/// Reads RowBinary rows: the six fixed columns, then each property as a String, which is its length
+/// as a varint and its bytes.
+pub fn read_rows(d: [u8], props: u64) -> Batch fails { BadRows } {
+    if props == 0 { return Batch.plain(from_row_binary(d) ?? fail BadRows { what: "the body must be whole RowBinary rows with ts before 2100" }) }
+    let out = Batch { rows: empty_chunk(), texts: Vec.new<Map<str, u32>>() }
+    for _ in 0..props { out.rows.props.push(std.bytes.Bytes.new()); out.texts.push(no_texts()) }
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < d.len() {
+        if at + ROW > d.len() { fail BadRows { what: "row ${n + 1} is cut short" } }
+        if std.bytes.load_u64_le(d, at) >= MAX_TS { fail BadRows { what: "row ${n + 1}: ts must be before 2100" } }
+        push_fixed(mut out.rows, d, at)
+        at = at + ROW
+        for p in 0..props {
+            if at >= d.len() { fail BadRows { what: "row ${n + 1} has ${p} of ${props} properties" } }
+            let len = d[at].to_u64()
+            at = at + 1
+            if len >= 128 {
+                if at >= d.len() { fail BadRows { what: "row ${n + 1} is cut short" } }
+                len = len - 128 + d[at].to_u64() * 128
+                at = at + 1
+            }
+            if len > MAX_TEXT { fail BadRows { what: "row ${n + 1}: a property is at most ${MAX_TEXT} bytes" } }
+            if at + len > d.len() { fail BadRows { what: "row ${n + 1} is cut short" } }
+            let text = d[at..at + len]
+            at = at + len
+            let id: Option<u32> = if len == 0 { .Some(0) } else { out.texts[p].lookup_bytes(text) }
+            if id is .None {
+                for x in text { if x < 32 || x == 127 { fail BadRows { what: "row ${n + 1}: a property can't contain control characters" } } }
+                let s = std.bytes.to_str(text) catch { std.Malformed { .. } => fail BadRows { what: "row ${n + 1}: a property must be UTF-8" } }
+                if s == "(none)" { fail BadRows { what: "row ${n + 1}: reports show a property that isn't given as (none), so leave it empty instead" } }
+                let new = out.texts[p].len().to_u32()
+                out.texts[p].insert(s, new)
+                id = .Some(new)
+            }
+            out.rows.props[p].push_u32_le(id ?? 0)
+        }
+        n = n + 1
+    }
+    out
+}
+
+/// The reverse of `read_rows`.
+pub fn write_rows(b: Batch) -> std.bytes.Bytes {
+    if b.rows.props.len() == 0 { return to_row_binary(b.rows) }
+    let fixed = to_row_binary(b.rows)
+    let n = b.rows.kind.len()
+    let o = std.bytes.Bytes.with_capacity(fixed.len() + n * b.rows.props.len() * 6)
+    for i in 0..n {
+        o.push_bytes(fixed.view_of()[i * ROW..i * ROW + ROW])
+        for p in 0..b.rows.props.len() {
+            let text: [u8] = b.texts[p].keys_view()[u32_at(b.rows.props[p], i).to_u64()]
+            if text.len() < 128 { o.push_byte(text.len().to_u8()) } else { o.push_byte((text.len() % 128 + 128).to_u8()); o.push_byte((text.len() / 128).to_u8()) }
+            o.push_bytes(text)
+        }
+    }
+    o
+}
+
+// ---- Texts on disk: for each one the property, its length and its bytes, in the order of numbering ----
+
+priv fn push_text(mut out: std.bytes.Bytes, prop: u64, text: str) {
+    out.push_byte(prop.to_u8())
+    out.push_byte(text.len().to_u8())
+    out.push_str(text)
+}
+
+/// Adds stored texts. Returns whether they make sense.
+pub fn load_texts(mut d: Dict, bytes: [u8]) -> bool {
+    let at: u64 = 0
+    while at < bytes.len() {
+        if at + 2 > bytes.len() { return false }
+        let p = bytes[at].to_u64()
+        let end = at + 2 + bytes[at + 1].to_u64()
+        if p >= d.names.len() || end > bytes.len() { return false }
+        let s = std.bytes.to_str(bytes[at + 2..end]) catch { std.Malformed { .. } => return false }
+        let id = d.texts[p].len().to_u32()
+        if d.texts[p].contains_str(s) { return false }
+        d.texts[p].insert(s, id)
+        at = end
+    }
+    true
+}
+
+/// Gives a batch's rows the dictionary's numbers, adding texts that are new to it and, encoded, to
+/// `new`. Returns `None` and changes nothing if a property would get too many texts.
+pub fn translate(mut d: Dict, b: Batch, mut new: std.bytes.Bytes) -> Option<Chunk> {
+    if b.texts.len() == 0 { return .Some(b.rows.clone()) }
+    for p in 0..b.texts.len() {
+        let more: u64 = 0
+        for s in b.texts[p].keys_view() { if !d.texts[p].contains_str(s) { more = more + 1 } }
+        if d.texts[p].len() + more > MAX_TEXTS { return .None }
+    }
+    let out = b.rows.clone()
+    for p in 0..b.texts.len() {
+        let to = Vec.with_capacity<u32>(b.texts[p].len())
+        let same = true
+        for s in b.texts[p].keys_view() {
+            let id = d.texts[p].lookup_str(s) ?? std.u32.MAX
+            if id == std.u32.MAX {
+                id = d.texts[p].len().to_u32()
+                d.texts[p].insert(s.clone(), id)
+                push_text(mut new, p, s)
+            }
+            same = same && id.to_u64() == to.len()
+            to.push(id)
+        }
+        if same { continue }
+        let ids = std.bytes.Bytes.with_capacity(b.rows.props[p].len())
+        for i in 0..b.rows.props[p].len() / 4 { ids.push_u32_le(to[u32_at(b.rows.props[p], i).to_u64()]) }
+        out.props[p] = ids
+    }
+    .Some(out)
+}

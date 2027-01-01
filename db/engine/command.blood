@@ -3,17 +3,19 @@ namespace engine
 // The text form of the analyses: one line in, tab-separated lines out.
 //
 //   metrics
-//   report events,users,revenue [by day|week|month|hour|weekday|country|kind] [compare]
-//   funnel view>cart>purchase [within=7d]
-//   retention [period=week] [periods=8] [first=signup] [return=any]
+//   properties
+//   report events,users,revenue [by day|week|month|hour|weekday|country|kind|PROPERTY] [compare]
+//   funnel view>cart>purchase [within=7d] [by PROPERTY]
+//   retention [period=week] [periods=8] [first=signup] [return=any] [by PROPERTY]
 //   sessions [gap=30m]
 //   paths [gap=30m] [top=10]
 //   rfm
 //   segment <condition>
 //
-// All but `metrics` take from=, to= (a date or epoch ms; `to` is exclusive), last=<duration>,
-// country=<0-255> and a trailing `where <condition>`; `report` also takes kind=.
-// A condition is `did EVENT [>= N] [in Nd]` or `spent >= N [in Nd]`, joined with and, or, not, ().
+// All but the first two take from=, to= (a date or epoch ms; `to` is exclusive), last=<duration>,
+// country=<0-255>, PROPERTY=<text> and a trailing `where <condition>`; `report` also takes kind=.
+// A condition is `did EVENT [with PROPERTY=<text>]... [>= N] [in Nd]` or `spent >= N [in Nd]`, joined
+// with and, or, not, (). Texts with spaces or brackets go in double quotes: campaign="summer sale".
 
 const METRICS: [str; 13] = [
     "events", "users", "sessions", "orders", "buyers", "revenue", "refunds", "net_revenue",
@@ -79,11 +81,49 @@ priv fn change_text(m: u64, now: Cell, was: Cell) -> str {
 
 // ---- Parsing ----
 
-priv fn words(line: str) -> Vec<str> {
-    let spaced = line.replace("\n", " ").replace("\t", " ").replace("\r", " ").replace("(", " ( ").replace(")", " ) ").replace(">=", " >= ")
+priv fn words(line: str) -> Vec<str> fails { AnalyticsError } {
+    let b: [u8] = line
     let out = Vec.new<str>()
-    for w in spaced.split(" ") { if w.len() > 0 { out.push(w.clone()) } }
+    let w = std.bytes.Bytes.new()
+    let any = false
+    let quoted = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i = i + 1
+        if quoted {
+            if c == 34 { quoted = false } else {
+                // A backslash takes the next character as it is.
+                if c == 92 && i < b.len() { c = b[i]; i = i + 1 }
+                w.push_byte(c)
+            }
+            continue
+        }
+        if c == 34 { quoted = true; any = true; continue }
+        let pair = c == 62 && i < b.len() && b[i] == 61
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 40 || c == 41 || pair {
+            if any { out.push(text_of(w)?); w.clear(); any = false }
+            if c == 40 { out.push("(") }
+            if c == 41 { out.push(")") }
+            if pair { out.push(">="); i = i + 1 }
+            continue
+        }
+        w.push_byte(c)
+        any = true
+    }
+    if quoted { fail AnalyticsError { what: "a quote isn't closed" } }
+    if any { out.push(text_of(w)?) }
     out
+}
+
+priv fn text_of(b: [u8]) -> str fails { AnalyticsError } {
+    std.bytes.to_str(b) catch { std.Malformed { .. } => fail AnalyticsError { what: "the command isn't UTF-8" } }
+}
+
+/// The number of a property's text. One that no event has is more likely a typing mistake than a question.
+priv fn number_of(d: Dict, p: u64, text: str) -> u64 fails { AnalyticsError } {
+    let id = d.texts[p].lookup_str(text) ?? fail AnalyticsError { what: "no event has ${d.names[p]}=${text}" }
+    id.to_u64()
 }
 
 priv fn number(s: str) -> u64 fails { AnalyticsError } {
@@ -122,7 +162,7 @@ priv fn date(s: str) -> u64 fails { AnalyticsError } {
 const MAX_OPS: u64 = 64
 const MAX_NESTING: u64 = 32
 
-priv struct Cursor { words: Vec<str>, at: u64, ops: Vec<Term> }
+priv struct Cursor { words: Vec<str>, at: u64, ops: Vec<Term>, marks: Vec<(u64, u64)> }
 
 priv fn peek(c: Cursor) -> str { if c.at < c.words.len() { c.words[c.at].clone() } else { "" } }
 priv fn take(mut c: Cursor) -> str { let w = peek(c); c.at = c.at + 1; w }
@@ -131,31 +171,34 @@ priv fn push_op(mut c: Cursor, op: Term) fails { AnalyticsError } {
     c.ops.push(op)
 }
 
-priv fn or_expr(mut c: Cursor, depth: u64) fails { AnalyticsError } {
-    and_expr(mut c, depth)?
-    while peek(c) == "or" { let _ = take(mut c); and_expr(mut c, depth)?; push_op(mut c, Term.Or)? }
+priv fn or_expr(mut c: Cursor, d: Dict, depth: u64) fails { AnalyticsError } {
+    and_expr(mut c, d, depth)?
+    while peek(c) == "or" { let _ = take(mut c); and_expr(mut c, d, depth)?; push_op(mut c, Term.Or)? }
 }
 
-priv fn and_expr(mut c: Cursor, depth: u64) fails { AnalyticsError } {
-    term(mut c, depth)?
-    while peek(c) == "and" { let _ = take(mut c); term(mut c, depth)?; push_op(mut c, Term.And)? }
+priv fn and_expr(mut c: Cursor, d: Dict, depth: u64) fails { AnalyticsError } {
+    term(mut c, d, depth)?
+    while peek(c) == "and" { let _ = take(mut c); term(mut c, d, depth)?; push_op(mut c, Term.And)? }
 }
 
-priv fn term(mut c: Cursor, depth: u64) fails { AnalyticsError } {
+priv fn term(mut c: Cursor, d: Dict, depth: u64) fails { AnalyticsError } {
     if depth >= MAX_NESTING { fail AnalyticsError { what: "the condition is nested too deeply" } }
     let w = take(mut c)
     match w {
-        "not" => { term(mut c, depth + 1)?; push_op(mut c, Term.Not)? }
+        "not" => { term(mut c, d, depth + 1)?; push_op(mut c, Term.Not)? }
         "(" => {
-            or_expr(mut c, depth + 1)?
+            or_expr(mut c, d, depth + 1)?
             if take(mut c) != ")" { fail AnalyticsError { what: "missing )" } }
         }
         "did" => {
             let kind = kind_of(take(mut c))?
+            let mark: u64 = 0
+            let named = Vec.new<u64>()
+            while peek(c) == "with" { let _ = take(mut c); mark = mark | mark_of(mut c, d, mut named)? }
             let least: u64 = 1
             if peek(c) == ">=" { let _ = take(mut c); least = number(take(mut c))? }
             let days = lookback(mut c)?
-            push_op(mut c, Term.Did { kind, least, days })?
+            push_op(mut c, Term.Did { kind, least, days, mark })?
         }
         "spent" => {
             if take(mut c) != ">=" { fail AnalyticsError { what: "write spent >= N" } }
@@ -167,6 +210,24 @@ priv fn term(mut c: Cursor, depth: u64) fails { AnalyticsError } {
     }
 }
 
+priv fn part_of_word(w: str, from: u64, to: u64) -> str { let v: view str = w[from..to]; v.to_owned() }
+
+/// The key bit for the next word, like `platform=ios`. `named` are the properties this event had before.
+priv fn mark_of(mut c: Cursor, d: Dict, mut named: Vec<u64>) -> u64 fails { AnalyticsError } {
+    let w = take(mut c)
+    let at = w.find("=") catch { std.NotFound {} => fail AnalyticsError { what: "write with PROPERTY=text, not with '${w}'" } }
+    let name = part_of_word(w, 0, at)
+    let text = part_of_word(w, at + 1, w.len())
+    let p = Dict.find(d, name) ?? fail AnalyticsError { what: "events have no property ${name}" }
+    if named.contains(p) { fail AnalyticsError { what: "${name} is given twice for one event, which can only have one" } }
+    named.push(p)
+    let pair = (PROP + p, number_of(d, p, text)?)
+    for i in 0..c.marks.len() { if c.marks[i] == pair { return 1u64 << i } }
+    if c.marks.len() == 8 { fail AnalyticsError { what: "a condition can use at most 8 different PROPERTY=text" } }
+    c.marks.push(pair)
+    1u64 << (c.marks.len() - 1)
+}
+
 priv fn lookback(mut c: Cursor) -> u64 fails { AnalyticsError } {
     if peek(c) != "in" { return 0 }
     let _ = take(mut c)
@@ -175,11 +236,11 @@ priv fn lookback(mut c: Cursor) -> u64 fails { AnalyticsError } {
     ms / DAY_MS
 }
 
-priv fn condition(words: Vec<str>) -> Vec<Term> fails { AnalyticsError } {
-    let c = Cursor { words: words.clone(), at: 0, ops: Vec.new<Term>() }
-    or_expr(mut c, 0)?
+priv fn condition(words: Vec<str>, d: Dict) -> (Vec<Term>, Vec<(u64, u64)>) fails { AnalyticsError } {
+    let c = Cursor { words: words.clone(), at: 0, ops: Vec.new<Term>(), marks: Vec.new<(u64, u64)>() }
+    or_expr(mut c, d, 0)?
     if c.at < c.words.len() { fail AnalyticsError { what: "unexpected '${peek(c)}' in the condition" } }
-    c.ops.clone()
+    (c.ops.clone(), c.marks.clone())
 }
 
 /// A command split into its parts.
@@ -190,10 +251,11 @@ priv struct Request {
     by: str,
     compare: bool,
     options: Map<str, str>,
+    /// Properties that events must have, as `Scope.only`.
+    only: Vec<(u64, u64)>,
     within: Vec<Term>,
+    marks: Vec<(u64, u64)>,
 }
-
-const OPTIONS: [str; 12] = ["from", "to", "last", "country", "kind", "within", "period", "periods", "first", "return", "gap", "top"]
 
 /// The options each verb takes besides from, to, last and country.
 priv fn allowed(verb: str, key: str) -> bool {
@@ -208,13 +270,13 @@ priv fn allowed(verb: str, key: str) -> bool {
     }
 }
 
-priv fn parse(line: str) -> Request fails { AnalyticsError } {
-    let w = words(line)
+priv fn parse(line: str, d: Dict) -> Request fails { AnalyticsError } {
+    let w = words(line)?
     if w.len() == 0 { fail AnalyticsError { what: "empty command" } }
-    let r = Request { verb: w[0].clone(), what: "", by: "", compare: false, options: Map.new<str, str>(), within: Vec.new<Term>() }
+    let r = Request { verb: w[0].clone(), what: "", by: "", compare: false, options: Map.new<str, str>(), only: Vec.new<(u64, u64)>(), within: Vec.new<Term>(), marks: Vec.new<(u64, u64)>() }
     match r.verb {
-        "metrics" | "report" | "funnel" | "retention" | "sessions" | "paths" | "rfm" | "segment" => (),
-        _ => fail AnalyticsError { what: "unknown command ${w[0]}; try metrics, report, funnel, retention, sessions, paths, rfm or segment" },
+        "metrics" | "properties" | "report" | "funnel" | "retention" | "sessions" | "paths" | "rfm" | "segment" => (),
+        _ => fail AnalyticsError { what: "unknown command ${w[0]}; try metrics, properties, report, funnel, retention, sessions, paths, rfm or segment" },
     }
     let i: u64 = 1
     if r.verb == "report" || r.verb == "funnel" {
@@ -228,17 +290,25 @@ priv fn parse(line: str) -> Request fails { AnalyticsError } {
             let rest = Vec.new<str>()
             let j = if x == "where" { i + 1 } else { i }
             while j < w.len() { rest.push(w[j].clone()); j = j + 1 }
-            r.within = condition(rest)?
+            let (ops, marks) = condition(rest, d)?
+            r.within = ops
+            r.marks = marks
             break
         }
         if x == "compare" && r.verb == "report" { r.compare = true; i = i + 1; continue }
-        if x == "by" && r.verb == "report" && i + 1 < w.len() { r.by = w[i + 1].clone(); i = i + 2; continue }
+        if x == "by" && (r.verb == "report" || r.verb == "funnel" || r.verb == "retention") && i + 1 < w.len() { r.by = w[i + 1].clone(); i = i + 2; continue }
         // `>= N` was split apart above, so an option is always a single word.
         let at = x.find("=") catch { std.NotFound {} => fail AnalyticsError { what: "unexpected '${x}'" } }
-        let pair = x.split("=")
-        if !allowed(r.verb, pair[0]) { fail AnalyticsError { what: "${w[0]} has no option ${pair[0]}=" } }
-        let val: view str = x[at + 1..]
-        r.options.insert(pair[0].clone(), val.to_owned())
+        let key = part_of_word(x, 0, at)
+        let val = part_of_word(x, at + 1, x.len())
+        if r.verb != "metrics" && r.verb != "properties" && Dict.find(d, key) is .Some(p) {
+            for (col, _) in r.only { if col == PROP + p { fail AnalyticsError { what: "${key} is given twice, and an event only has one" } } }
+            r.only.push((PROP + p, number_of(d, p, val)?))
+            i = i + 1
+            continue
+        }
+        if !allowed(r.verb, key) { fail AnalyticsError { what: "${w[0]} has no option ${key}=" } }
+        r.options.insert(key, val)
         i = i + 1
     }
     if r.verb == "segment" && r.within.len() == 0 { fail AnalyticsError { what: "segment needs a condition, like: segment did purchase in 30d" } }
@@ -253,6 +323,8 @@ priv fn option(r: Request, key: str) -> Option<str> {
 priv fn scope_of(r: Request, now: u64) -> Scope fails { AnalyticsError } {
     let s = Scope.all(now)
     s.within = r.within.clone()
+    s.marks = r.marks.clone()
+    s.only = r.only.clone()
     if option(r, "from") is .Some(x) { s.from = date(x)? }
     if option(r, "to") is .Some(x) { s.to = date(x)? }
     if option(r, "last") is .Some(x) {
@@ -269,7 +341,8 @@ priv fn scope_of(r: Request, now: u64) -> Scope fails { AnalyticsError } {
     s
 }
 
-priv fn dimension(by: str) -> Dimension fails { AnalyticsError } {
+priv fn dimension(by: str, d: Dict) -> Dimension fails { AnalyticsError } {
+    if Dict.find(d, by) is .Some(p) { return Dimension.Prop { at: p, texts: d.texts[p].len() } }
     match by {
         "" => Dimension.Total,
         "hour" => Dimension.Time(Period.Hour),
@@ -279,19 +352,33 @@ priv fn dimension(by: str) -> Dimension fails { AnalyticsError } {
         "weekday" => Dimension.Weekday,
         "country" => Dimension.Country,
         "kind" => Dimension.Kind,
-        _ => fail AnalyticsError { what: "can't group by ${by}; use hour, day, week, month, weekday, country or kind" },
+        _ => fail AnalyticsError { what: "can't group by ${by}; use hour, day, week, month, weekday, country, kind or a property" },
     }
 }
 
 const WEEKDAYS: [str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
-priv fn label(key: u64, by: Dimension) -> str {
+/// The position of each of a property's texts in alphabetical order; see `Scan.rank`.
+priv fn ranks(d: Dict, p: u64) -> Vec<u32> {
+    let sorted = Vec.with_capacity<(str, u64)>(d.texts[p].len())
+    for s in d.texts[p].keys_view() { sorted.push((s.clone(), sorted.len())) }
+    sorted.sort()
+    let out = Vec.filled<u32>(sorted.len(), 0)
+    for i in 0..sorted.len() { out[sorted[i].1] = i.to_u32() }
+    out
+}
+
+/// A property's text, in words if it is empty. `read_rows` refuses those words as a text.
+priv fn prop_text(d: Dict, p: u64, id: u64) -> str { if id == 0 { "(none)" } else { d.texts[p].keys_view()[id].clone() } }
+
+priv fn label(key: u64, by: Dimension, d: Dict) -> str {
     match by {
         Dimension.Total => "total",
         Dimension.Time(p) => period_label(key, p),
         Dimension.Weekday => WEEKDAYS[key].clone(),
         Dimension.Country => "${key}",
         Dimension.Kind => kind_name(key),
+        Dimension.Prop { at, .. } => prop_text(d, at, key),
     }
 }
 
@@ -300,9 +387,12 @@ priv fn label(key: u64, by: Dimension) -> str {
 /// A report with more rows than this is refused.
 const MAX_LINES: u64 = 100000
 
-/// Runs one command over `t`.
-pub fn run_analytics(t: Table, line: str) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
-    let r = parse(line)?
+/// Runs one command over `t`, which has no properties.
+pub fn run_analytics(t: Table, line: str) -> str needs { std.tasks.Tasks } fails { AnalyticsError } { run_analytics_with(t, Dict.new(Vec.new<str>()), line)? }
+
+/// Runs one command over `t`, whose properties are described by `d`.
+pub fn run_analytics_with(t: Table, d: Dict, line: str) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+    let r = parse(line, d)?
     let now = data_end(t)
     let s = scope_of(r, now)?
     match r.verb {
@@ -311,9 +401,14 @@ pub fn run_analytics(t: Table, line: str) -> str needs { std.tasks.Tasks } fails
             for i in 0..13u64 { o.push("${METRICS[i]}\t${ABOUT[i]}\n") }
             o
         }
-        "report" => run_report(t, r, s)?,
-        "funnel" => run_funnel(t, r, s)?,
-        "retention" => run_retention(t, r, s)?,
+        "properties" => {
+            let o = "property\tdifferent_texts\n"
+            for p in 0..d.names.len() { o.push("${d.names[p]}\t${d.texts[p].len() - 1}\n") }
+            o
+        }
+        "report" => run_report(t, d, r, s)?,
+        "funnel" => run_funnel(t, d, r, s)?,
+        "retention" => run_retention(t, d, r, s)?,
         "sessions" => run_sessions(t, s, gap_of(r)?),
         "paths" => {
             let top = if option(r, "top") is .Some(x) { number(x)? } else { 10u64 }
@@ -342,7 +437,8 @@ priv fn row(name: str, metrics: Vec<u64>, c: Cell) -> str {
     o
 }
 
-priv fn run_report(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+priv fn run_report(t: Table, d: Dict, r: Request, scope: Scope) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+    let s = scope.clone()
     let metrics = Vec.new<u64>()
     let o = if r.by.len() == 0 { "range" } else { r.by.clone() }
     for name in r.what.split(",") {
@@ -353,7 +449,7 @@ priv fn run_report(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Task
         o.push("\t${name}")
     }
     o.push("\n")
-    let by = dimension(r.by)?
+    let by = dimension(r.by, d)?
     let kinds = Vec.filled<bool>(256, true)
     if option(r, "kind") is .Some(x) {
         let want = kind_of(x)?
@@ -368,17 +464,22 @@ priv fn run_report(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Task
     let dur = false
     let visits = metrics.contains(2)
     for m in metrics { if m >= 5 && m <= 9 { price = true }; if m == 11 { dur = true } }
+    if visits && by is Dimension.Prop { at, .. } { s.rank = ranks(d, at) }
     let (rows, total) = report(t, s, by, kinds, price, dur, visits)
     if by != Dimension.Total {
         if rows.len() > MAX_LINES { fail AnalyticsError { what: "more than ${MAX_LINES} rows; narrow the range or group by something coarser" } }
-        for (key, c) in rows { o.push(row(label(key, by), metrics, c)) }
+        // Numbers of texts depend on which arrived first, so order those rows by text.
+        let lines = Vec.new<(str, u64)>()
+        for i in 0..rows.len() { lines.push((label(rows[i].0, by, d), i)) }
+        if by is Dimension.Prop { .. } { lines.sort() }
+        for (name, i) in lines { o.push(row(name, metrics, rows[i].1)) }
     }
     o.push(row("total", metrics, total))
     if r.compare {
         if s.from == 0 || s.to == std.u64.MAX || s.to <= s.from { fail AnalyticsError { what: "compare needs a range: last= or from= and to=" } }
         let len = s.to - s.from
         if len > s.from { fail AnalyticsError { what: "the previous period would start before 1970" } }
-        let before = Scope { from: s.from - len, to: s.from, country: s.country, within: s.within.clone(), now: s.now }
+        let before = Scope { from: s.from - len, to: s.from, country: s.country, only: s.only.clone(), within: s.within.clone(), marks: s.marks.clone(), rank: Vec.new<u32>(), now: s.now }
         let (_, was) = report(t, before, Dimension.Total, kinds, price, dur, visits)
         o.push(row("previous", metrics, was))
         o.push("change")
@@ -388,22 +489,46 @@ priv fn run_report(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Task
     o
 }
 
-priv fn run_funnel(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+priv fn run_funnel(t: Table, d: Dict, r: Request, scope: Scope) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+    let s = scope.clone()
     let steps = Vec.new<u64>()
     for name in r.what.split(">") { steps.push(kind_of(name)?) }
     if steps.len() < 2 || steps.len() > 10 { fail AnalyticsError { what: "a funnel has 2 to 10 steps, like view>cart>purchase" } }
     let window = if option(r, "within") is .Some(x) { duration(x)? } else { 7 * DAY_MS }
-    let (reached, median) = funnel(t, s, steps.clone(), window)
-    let o = "step\tevent\tusers\tpercent_of_first\tpercent_of_previous\n"
-    for i in 0..steps.len() {
-        let prev = if i == 0 { reached[0] } else { reached[i - 1] }
-        o.push("${i + 1}\t${kind_name(steps[i])}\t${reached[i]}\t${percent_text(reached[i], reached[0])}\t${percent_text(reached[i], prev)}\n")
+    let head = "step\tevent\tusers\tpercent_of_first\tpercent_of_previous\n"
+    if r.by.len() == 0 {
+        let (reached, median) = funnel(t, s, steps.clone(), window)
+        return "${head}${funnel_lines("", steps, reached, median)}"
     }
-    if median is .Some(ms) { o.push("median_seconds_to_finish\t${ratio_text(ms, SECOND_MS)}\n") }
+    let p = Dict.find(d, r.by) ?? fail AnalyticsError { what: "a funnel can be split by a property, not by ${r.by}" }
+    s.rank = ranks(d, p)
+    let lines = Vec.new<(str, str)>()
+    for (v, reached, median) in funnel_split(t, s, steps.clone(), window, PROP + p, d.texts[p].len()) {
+        let name = prop_text(d, p, v)
+        lines.push((name.clone(), funnel_lines("${name}\t", steps, reached, median)))
+    }
+    if lines.len() * steps.len() > MAX_LINES { fail AnalyticsError { what: "more than ${MAX_LINES} rows; ${r.by} has too many different texts" } }
+    lines.sort()
+    let o = "${r.by}\t${head}"
+    for (_, x) in lines { o.push(x) }
     o
 }
 
-priv fn run_retention(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+priv fn funnel_lines(start: str, steps: Vec<u64>, reached: Vec<u64>, median: Option<u64>) -> str {
+    let o = ""
+    for i in 0..steps.len() {
+        let prev = if i == 0 { reached[0] } else { reached[i - 1] }
+        o.push("${start}${i + 1}\t${kind_name(steps[i])}\t${reached[i]}\t${percent_text(reached[i], reached[0])}\t${percent_text(reached[i], prev)}\n")
+    }
+    if median is .Some(ms) { o.push("${start}median_seconds_to_finish\t${ratio_text(ms, SECOND_MS)}\n") }
+    o
+}
+
+/// Most counters per worker for a split retention table: 32 MB.
+const MAX_COHORT_CELLS: u64 = 8388608
+
+priv fn run_retention(t: Table, d: Dict, r: Request, scope: Scope) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+    let s = scope.clone()
     let name = option(r, "period") ?? "week"
     let by = match name {
         "day" => Period.Day,
@@ -415,16 +540,30 @@ priv fn run_retention(t: Table, r: Request, s: Scope) -> str needs { std.tasks.T
     if periods < 1 || periods > 60 { fail AnalyticsError { what: "periods is 1 to 60" } }
     let first = event_or_any(option(r, "first") ?? "any")?
     let again = event_or_any(option(r, "return") ?? "any")?
-    let o = "cohort\tusers"
+    let split = r.by.len() > 0
+    let p = if split { Dict.find(d, r.by) ?? fail AnalyticsError { what: "retention can be split by a property, not by ${r.by}" } } else { 0u64 }
+    // A filter on the same property leaves one value, so there is nothing to split.
+    let alone: Option<u64> = .None
+    for (col, id) in s.only { if split && col == PROP + p { alone = .Some(id) } }
+    let apart = split && alone is .None
+    let texts = if apart { d.texts[p].len() } else { 1u64 }
+    if apart { s.rank = ranks(d, p) }
+    if apart && retention_cells(t, s, by, periods, texts) > MAX_COHORT_CELLS { fail AnalyticsError { what: "${r.by} has ${texts - 1} different texts in this database, too many to split by; use fewer periods=, a longer period= or ${r.by}=text" } }
+    let o = if split { "${r.by}\tcohort\tusers" } else { "cohort\tusers" }
     for l in 1..=periods { o.push("\t${name}_${l}") }
     o.push("\n")
     // The newest period there is data for. Later ones haven't happened yet.
     let newest = if s.now == 0 { 0u64 } else { period_index(s.now - 1, by) }
-    for c in retention(t, s, by, periods, first, again) {
-        o.push("${period_label(c.period, by)}\t${c.size}")
-        for l in 1..=periods { o.push(if c.period + l > newest { "\t-" } else { "\t${percent_text(c.back[l - 1], c.size)}" }) }
-        o.push("\n")
+    let lines = Vec.new<(str, u64, str)>()
+    for c in retention_split(t, s, by, periods, first, again, if apart { PROP + p } else { 0u64 }, texts) {
+        let value = if split { prop_text(d, p, alone ?? c.value) } else { "" }
+        let x = "${period_label(c.period, by)}\t${c.size}"
+        for l in 1..=periods { x.push(if c.period + l > newest { "\t-" } else { "\t${percent_text(c.back[l - 1], c.size)}" }) }
+        lines.push((value, c.period, x))
     }
+    if lines.len() > MAX_LINES { fail AnalyticsError { what: "more than ${MAX_LINES} rows; narrow the range" } }
+    lines.sort()
+    for (value, _, x) in lines { if split { o.push("${value}\t") }; o.push("${x}\n") }
     o
 }
 

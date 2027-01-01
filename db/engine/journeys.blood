@@ -73,3 +73,33 @@ pub fn spread_users(c: Chunk) -> Chunk {
     for i in 0..c.kind.len() { out.user.push_u32_le(hash32(u32_at(c.user, i), SCAN_MUL)) }
     out
 }
+
+/// Names of the properties that `mobile` adds.
+pub const MOBILE: [str; 3] = ["platform", "app_version", "campaign"]
+
+const CAMPAIGNS: [str; 6] = ["spring_sale", "summer sale", "friends", "search_ads", "video", "newsletter"]
+
+/// The same rows from people with phones: each user has a platform, app versions roll out over time,
+/// some users a little late, and signups may name the campaign that brought them.
+pub fn mobile(c: Chunk) -> Batch {
+    let b = Batch { rows: c.clone(), texts: Vec.new<Map<str, u32>>() }
+    for _ in 0..3u64 { b.rows.props.push(std.bytes.Bytes.with_capacity(c.kind.len() * 4)); b.texts.push(no_texts()) }
+    for s in ["ios", "android", "web"] { b.texts[0].insert(s.clone(), b.texts[0].len().to_u32()) }
+    // A new version every 10 days, numbered 5.0 and up. The web has none.
+    for i in 0..40u64 { b.texts[1].insert("5.${i}", b.texts[1].len().to_u32()) }
+    for s in CAMPAIGNS { b.texts[2].insert(s.clone(), b.texts[2].len().to_u32()) }
+    let ks: [u8] = c.kind.view_of()
+    for i in 0..ks.len() {
+        let r = mix64(u32_at(c.user, i).to_u64() + 77)
+        let platform = if r % 100 < 41 { 1u64 } else if r % 100 < 88 { 2 } else { 3 }
+        let day = (u64_at(c.ts, i) - BASE_MS) / DAY_MS
+        let late = (r >> 8) % 7
+        let version = if platform == 3 { 0u64 } else { 1 + std.num.min((day + 7 - late) / 10, 39) }
+        let from = (r >> 16) % 20
+        let campaign = if ks[i].to_u64() == SIGNUP && from < 6 { from + 1 } else { 0u64 }
+        b.rows.props[0].push_u32_le(platform.to_u32())
+        b.rows.props[1].push_u32_le(version.to_u32())
+        b.rows.props[2].push_u32_le(campaign.to_u32())
+    }
+    b
+}

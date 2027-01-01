@@ -19,17 +19,22 @@ pub const CHECKOUT: u64 = 5
 pub const PURCHASE: u64 = 6
 pub const REFUND: u64 = 7
 
-const NAMES: [str; 8] = ["view", "search", "click", "cart", "signup", "checkout", "purchase", "refund"]
+const KINDS: [str; 16] = [
+    "view", "search", "click", "cart", "signup", "checkout", "purchase", "refund",
+    "install", "app_open", "screen_view", "login", "push_received", "push_open", "app_update", "uninstall",
+]
 
 /// The name of a kind, or its number if it has none.
-pub fn kind_name(k: u64) -> str { if k < 8 { NAMES[k].clone() } else { "${k}" } }
+pub fn kind_name(k: u64) -> str { if k < 16 { KINDS[k].clone() } else { "${k}" } }
 
 /// A kind given by name or number.
 pub fn kind_of(s: str) -> u64 fails { AnalyticsError } {
-    for k in 0..8u64 { if NAMES[k] == s { return k } }
+    for k in 0..16u64 { if KINDS[k] == s { return k } }
     let n: Option<u64> = try std.num.parse_u64(s)
     if n is .Some(k) { if k < 256 { return k } }
-    fail AnalyticsError { what: "unknown event ${s}; use view, search, click, cart, signup, checkout, purchase, refund or 0-255" }
+    let names = ""
+    for x in KINDS { names.push("${x}, ") }
+    fail AnalyticsError { what: "unknown event ${s}; use ${names}or 0-255" }
 }
 
 // ---- Calendar ----
@@ -121,9 +126,10 @@ pub fn percent_text(num: u64, den: u64) -> str { ratio_text(num * 100, den) }
 
 // ---- Segments ----
 
-/// A segment in postfix order. `days` is how far back to look, or 0 for all of history.
+/// A segment in postfix order. `days` is how far back to look, or 0 for all of history. `mark` is the
+/// bits that an event's key must have; see `Scan.marks`.
 @derive(Copy) pub enum Term {
-    Did { kind: u64, least: u64, days: u64 },
+    Did { kind: u64, least: u64, days: u64, mark: u64 },
     Spent { least: u64, days: u64 },
     Not,
     And,
@@ -145,10 +151,10 @@ pub fn matches(ops: [Term], keys: [u64], price: [u32], now: u64) -> bool {
     let s: u64 = 0
     for i in 0..ops.len() {
         match ops[i] {
-            Term.Did { kind, least, days } => {
+            Term.Did { kind, least, days, mark } => {
                 let since = since_of(now, days) << 16
                 let n: u64 = 0
-                for k in keys { if key_kind(k) == kind && k >= since { n = n + 1 } }
+                for k in keys { if key_kind(k) == kind && k >= since && k & mark == mark { n = n + 1 } }
                 s = (s << 1) | (if n >= least { 1u64 } else { 0u64 })
             }
             Term.Spent { least, days } => {

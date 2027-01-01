@@ -32,8 +32,10 @@ What was awkward is written down too, including a compiler bug: see the [frictio
 
 ## Analytics
 
-Events have a time, a user, a kind, a country, a duration and a price. The kinds are named `view`, `search`, `click`,
-`cart`, `signup`, `checkout`, `purchase` and `refund` (0 to 7; others go by number).
+Events have a time, a user, a kind, a country, a duration and a price, plus any text [properties](#properties) you
+declare, such as a platform or a campaign. The kinds 0 to 15 are named `view`, `search`, `click`, `cart`, `signup`,
+`checkout`, `purchase`, `refund`, `install`, `app_open`, `screen_view`, `login`, `push_received`, `push_open`,
+`app_update` and `uninstall`; others, up to 255, go by number.
 
 ```sh
 out/engine story /tmp/shop 200000 90                                 # made-up journeys
@@ -45,7 +47,8 @@ curl --data 'retention period=week first=signup' localhost:8123/analytics
 | Command | Answers |
 |---|---|
 | `metrics` | The metric catalog: what each one means and whether it adds up |
-| `report users,revenue,aov by week` | Metrics by `hour`, `day`, `week`, `month`, `weekday`, `country` or `kind`; `compare` adds the previous period |
+| `properties` | The properties of this database and how many different texts each has |
+| `report users,revenue,aov by week` | Metrics by `hour`, `day`, `week`, `month`, `weekday`, `country`, `kind` or a property; `compare` adds the previous period |
 | `funnel view>cart>purchase within=7d` | Users reaching each step in order within the window, and the median time to finish |
 | `retention period=week first=signup` | Cohorts and the share that came back 1, 2, ... periods later |
 | `sessions gap=30m` | Sessions per user, length, bounce and purchase rates, entry events |
@@ -53,14 +56,45 @@ curl --data 'retention period=week first=signup' localhost:8123/analytics
 | `rfm` | Buyers scored 1 to 5 on recency, frequency (purchases, up to 5) and money, grouped into champions, loyal, new, steady, at risk and lost |
 | `segment did cart in 30d and not did purchase in 30d` | How many users match, and their revenue |
 
-Every command but `metrics` takes `from=`, `to=` (a date or epoch milliseconds; `to` is exclusive), `last=7d`,
-`country=` and a trailing `where <condition>`, so any analysis can be run on a segment:
+Every command but `metrics` and `properties` takes `from=`, `to=` (a date or epoch milliseconds; `to` is exclusive), `last=7d`,
+`country=`, `PROPERTY=text` and a trailing `where <condition>`, so any analysis can be run on a segment:
 
 ```
 funnel view>cart>purchase where spent >= 20000 and not did refund in 90d
 ```
 
-A condition is `did EVENT [>= N] [in Nd]` or `spent >= N [in Nd]`, combined with `and`, `or`, `not` and brackets.
+A condition is `did EVENT [with PROPERTY=text] [>= N] [in Nd]` or `spent >= N [in Nd]`, combined with `and`, `or`, `not` and brackets.
+
+### Properties
+
+Declare them when creating the database; they can't be changed later.
+
+```sh
+out/engine create /tmp/app platform app_version campaign
+out/engine story /tmp/mobile 200000 90 mobile                        # or made-up events with these three
+out/engine analytics /tmp/mobile 'report users,revenue by platform'
+```
+
+```
+report users,sessions by app_version platform=ios
+funnel view>cart>purchase by platform
+retention period=week first=signup by platform
+funnel view>cart>purchase where did signup with campaign="summer sale"
+segment did push_open with platform=ios with app_version=5.2 in 7d
+```
+
+- **Inserting:** the RowBinary row is followed by one `String` per property, in the order they were declared. An empty text
+  means not given; reports show it as `(none)`, and `platform=""` selects it.
+- **Splitting:** `funnel ... by` counts a user under the value of their first event of the first step, `retention ... by`
+  under that of the event that put them in their cohort. `sessions`, `paths` and `rfm` can be filtered but not split.
+- **Filtering:** `platform=ios` keeps the events that have it. `did EVENT with A=x with B=y` needs one event with both.
+  A value that no event has is refused, as it is more likely a typing mistake, and so are two values for one property.
+- **Limits:** 16 properties, 200 bytes per text, 65,535 different texts per property. They suit platforms, versions and
+  campaigns, not order numbers or URLs. The text `(none)` is refused on insert. A batch that would exceed the limit is refused whole. SQL doesn't see properties.
+
+Each row stores a small number per property, bit-packed like the other columns; the texts are kept once, in `dict.pak`. New
+texts are logged in the same record as the rows that use them, so a crash can't separate the two. A database without
+properties has exactly the same files as before.
 
 **How the numbers are defined**
 
@@ -69,7 +103,9 @@ A condition is `did EVENT [>= N] [in Nd]` or `spent >= N [in Nd]`, combined with
 - `from=`/`to=` choose the events analysed. A `where` condition looks at a user's whole history up to now.
 - A funnel counts events inside the date range. Retention picks cohorts by their first event in it and counts returns
   whenever they happen. The newest period of a cohort table may be only partly over.
-- Events of one user with the same millisecond are ordered by kind, so arrival order never changes an answer.
+- Events of one user with the same millisecond are ordered by kind, then by the text of the property split by, so
+  arrival order never changes an answer.
+- The last rows of a report are its totals, even if a property has a text called `total`.
 - `kind=` narrows a report to one event, so only `events`, `users`, `avg_duration` and `events_per_user` go with it.
 - The server refuses rows dated more than a day ahead of its clock, which would move "now" for every query.
 - There are no device or login identities to stitch together: a user is the number in the row.
@@ -88,9 +124,14 @@ worked out by hand. 12,480 random queries on 96 awkward datasets (late rows, tie
 same answers as the earlier, sorting version. 25 deliberate bugs were planted in the fast paths. The tests first
 missed five of the initial 17; with tests added for those, all 25 are caught.
 
+Properties were checked the same way, including power loss at every step and 40 `kill -9`s of a server under load whose
+clients kept inventing texts (`bench/crash_props.py`): every batch was there once, with the right texts. About 30,000 random queries
+on 459 random databases matched an independent model in Python. Of the first 19 deliberate bugs the tests missed five; now
+those and six more are all caught.
+
 ### Against ClickHouse
 
-**Blood is faster on all eight: clearly on seven, and by only 7 to 11% on paths.** Blood has one table, in time order.
+**Blood is faster on all eight: clearly on seven, and by only 6 to 11% on paths.** Blood has one table, in time order.
 ClickHouse 26.12.13.5 gets every question in up to four formulations on four table layouts, and its fastest one counts.
 Same 25.4M events from 2M users, both asked over HTTP, median ms of 9 runs, Apple M4 Pro, 1 Jan 2027. All 104 answers match.
 
@@ -113,16 +154,31 @@ Those users are numbered 0, 1, 2, ..., which suits Blood's bitmaps. With user nu
 | Best ClickHouse | 67 | 60 | 27 | 36 | 88 | 43 | 43 | 26 |
 | Best ClickHouse / Blood | 2.8x | 1.7x | 1.5x | 1.3x | 1.9x | 1.1x | 2.7x | 1.3x |
 
+**With properties.** The same events with a platform, an app version and a campaign, which are `LowCardinality(String)`
+columns in ClickHouse. Median ms of 7 runs; all 76 answers match, for both kinds of user numbers. Blood is ahead on all
+seven questions, by 1.3x to 3.3x.
+
+| | Blood | ClickHouse, by time | by user | partitioned by user | by kind | Best ClickHouse / Blood | Same, spread user numbers |
+|---|---|---|---|---|---|---|---|
+| By platform | 16 | 103 | 49 | 68 | 46 | 2.8x | 2.4x |
+| By app version | 32 | 127 | 56 | 73 | 58 | 1.7x | 2.7x |
+| iOS report by month | 15 | 78 | 53 | 46 | 48 | 3.1x | 3.3x |
+| iOS funnel | 19 | 72 | 54 | 47 | 53 | 2.4x | 2.2x |
+| Funnel for a campaign | 19 | 75 | 54 | 38 | 34 | 1.8x | 1.3x |
+| Retention by platform | 32 | 155 | 81 | 61 | 138 | 1.9x | 1.7x |
+| Sessions on Android | 26 | 90 | 72 | 69 | 78 | 2.6x | 2.7x |
+
 **Read this with care.**
 
-- These are eight questions on one machine and made-up data. Blood's analyses are hand-written for a fixed 6-column
-  schema; ClickHouse answers any SQL. The questions were also the ones Blood was tuned on.
+- These are fifteen questions on one machine and made-up data. Blood's analyses are hand-written for one kind
+  of table; ClickHouse answers any SQL. The questions were also the ones Blood was tuned on.
 - **An earlier version of this page was unfair to ClickHouse** on sessions and paths: it listed 577 and 408 ms, from slow
   SQL. Written well, the same questions take about 86 and 44 ms. There may be faster formulations still; corrections are welcome.
 - ClickHouse could store pre-aggregated states, and so could Blood; neither does here.
 - The funnel's median time to finish is not compared, as `windowFunnel` does not give it.
 
-Run it with `sh setup.sh --with-clickhouse && python3 -I bench/analytics.py`, and add `2000000 90 9 spread` for the second table.
+Run it with `sh setup.sh --with-clickhouse && python3 -I bench/analytics.py`, and add `2000000 90 9 spread` for the second table
+or `2000000 90 7 mobile` for the third.
 
 ## Engine benchmarks
 
@@ -137,6 +193,7 @@ python3 -I bench/compare.py 3 5                                             # ch
 python3 -I bench/crash.py 400                                               # kill -9 the writer, check recovery
 python3 -I bench/ingest.py                                                  # durable ingest speed, one writer
 python3 -I bench/crash_serve.py 200                                         # kill -9 the server under load
+python3 -I bench/crash_props.py 40                                          # the same for events with properties
 python3 -I bench/serve.py                                                   # HTTP, against a ClickHouse server
 python3 -I bench/sql.py 2 3                                                 # 28 SQL queries: check answers, then time
 python3 -I bench/fuzz_sql.py 4000 SEED [ROWS]                               # random SQL, compared with ClickHouse
@@ -202,7 +259,7 @@ writes a finished part per insert.
 
 ## Live server (stage 4)
 
-`POST /insert` takes rows in ClickHouse's RowBinary layout (ts, user, kind, country, dur, price; 8 MiB at most) and
+`POST /insert` takes rows in ClickHouse's RowBinary layout (ts, user, kind, country, dur, price, then any properties; 8 MiB at most) and
 answers once they are flushed to the drive. `GET /q/1` to `/q/8` run the queries, `GET /stats` counts. It listens on
 127.0.0.1 only and has no authentication.
 

@@ -19,37 +19,49 @@ pub const PRICE: u64 = 5
 
 /// Index entry per block, all little-endian u64: rows; min and max of ts, dur and price;
 /// then offset, base, step and width of each of the six columns; then the length of the block's
-/// data (low 32 bits) and its crc32c (high 32 bits).
+/// data (low 32 bits) and its crc32c (high 32 bits); then offset, base, step and width of each
+/// property, if the database has any.
 pub const ENTRY: u64 = 256
+/// Column number of the first property.
+pub const PROP: u64 = 6
+
+pub fn entry_len(props: u64) -> u64 { ENTRY + props * 32 }
+
+/// Where column `c`'s four fields start in an entry. The properties come after the checksum.
+@inline(always) priv fn field_at(c: u64) -> u64 { if c < PROP { 56 + c * 32 } else { 64 + c * 32 } }
+
 pub const RAW: u64 = 64
 
 pub struct Packed { data: std.bytes.Bytes, index: std.bytes.Bytes }
 
 /// Blocks from `split` on keep their data in `tail` instead: rows not in data.pak yet.
-pub struct Table { rows: u64, data: view [u8], index: view [u8], tail: view [u8], split: u64 }
+pub struct Table { rows: u64, data: view [u8], index: view [u8], tail: view [u8], split: u64, stride: u64 }
 
 pub fn table_of(data: [u8], index: [u8]) -> Table { table_with_tail(data, index, index.len() / ENTRY, data) }
 
-pub fn table_with_tail(data: [u8], index: [u8], split: u64, tail: [u8]) -> Table {
-    let nb = index.len() / ENTRY
+pub fn table_with_tail(data: [u8], index: [u8], split: u64, tail: [u8]) -> Table { table_with_props(data, index, split, tail, 0) }
+
+pub fn table_with_props(data: [u8], index: [u8], split: u64, tail: [u8], props: u64) -> Table {
+    let stride = entry_len(props)
+    let nb = index.len() / stride
     let rows: u64 = 0
-    for b in 0..nb { rows = rows + std.bytes.load_u64_le(index, b * ENTRY) }
-    Table { rows, data, index, tail, split }
+    for b in 0..nb { rows = rows + std.bytes.load_u64_le(index, b * stride) }
+    Table { rows, data, index, tail, split, stride }
 }
 
 pub fn blocks(t: Table) -> u64 {
     // `t.index.len()` directly on the field hits a compiler bug in Blood 0.0.28 (invalid_bir).
     let index: [u8] = t.index
-    index.len() / ENTRY
+    index.len() / t.stride
 }
-@inline(always) pub fn block_rows(t: Table, b: u64) -> u64 { std.bytes.load_u64_le(t.index, b * ENTRY) }
+@inline(always) pub fn block_rows(t: Table, b: u64) -> u64 { std.bytes.load_u64_le(t.index, b * t.stride) }
 /// `k`: 0 and 1 are ts min and max, 2 and 3 dur, 4 and 5 price.
-@inline(always) pub fn zone(t: Table, b: u64, k: u64) -> u64 { std.bytes.load_u64_le(t.index, b * ENTRY + 8 + k * 8) }
-@inline(always) pub fn meta(t: Table, b: u64, c: u64, f: u64) -> u64 { std.bytes.load_u64_le(t.index, b * ENTRY + 56 + c * 32 + f * 8) }
+@inline(always) pub fn zone(t: Table, b: u64, k: u64) -> u64 { std.bytes.load_u64_le(t.index, b * t.stride + 8 + k * 8) }
+@inline(always) pub fn meta(t: Table, b: u64, c: u64, f: u64) -> u64 { std.bytes.load_u64_le(t.index, b * t.stride + field_at(c) + f * 8) }
 
 /// Whether block `b`'s data still matches its checksum.
 pub fn block_ok(t: Table, b: u64) -> bool {
-    let x = std.bytes.load_u64_le(t.index, b * ENTRY + 248)
+    let x = std.bytes.load_u64_le(t.index, b * t.stride + 248)
     let at = meta(t, b, TS, 0)
     let end = at + (x & 0xffffffff)
     let data: [u8] = if b < t.split { t.data } else { t.tail }
@@ -149,7 +161,7 @@ priv fn entry(mut out: Packed, base: u64, step: u64, w: u64) {
 
 /// Encodes raw rows. Offsets in the index start at `data_at`, where the data will be appended.
 pub fn encode(c: Chunk, data_at: u64) -> Packed {
-    let out = Packed { data: std.bytes.Bytes.with_capacity(c.kind.len() * 9), index: std.bytes.Bytes.with_capacity(ENTRY * 16) }
+    let out = Packed { data: std.bytes.Bytes.with_capacity(c.kind.len() * 9), index: std.bytes.Bytes.with_capacity(entry_len(c.props.len()) * 16) }
     let lo: u64 = 0
     while lo < c.kind.len() {
         let hi = std.num.min(lo + BLOCK, c.kind.len())
@@ -163,8 +175,10 @@ pub fn encode(c: Chunk, data_at: u64) -> Packed {
         encode8(c.country, lo, hi, mut out)
         let (d0, d1) = encode32(c.dur, lo, hi, mut out)
         let (p0, p1) = encode32(c.price, lo, hi, mut out)
+        out.index.push_u64_le(0)
+        for x in c.props { let _ = encode32(x, lo, hi, mut out) }
         let body = out.data.view_of()[from..]
-        out.index.push_u64_le((std.hash.crc32c(body).to_u64() << 32) | body.len())
+        out.index.put_u64_le(start + ENTRY - 8, (std.hash.crc32c(body).to_u64() << 32) | body.len())
         out.index.put_u64_le(start + 8, u64_at(c.ts, lo))
         out.index.put_u64_le(start + 16, u64_at(c.ts, hi - 1))
         out.index.put_u64_le(start + 24, d0)
@@ -173,14 +187,15 @@ pub fn encode(c: Chunk, data_at: u64) -> Packed {
         out.index.put_u64_le(start + 48, p1)
         lo = hi
     }
-    shift_offsets(mut out.index, data_at)
+    shift_offsets(mut out.index, data_at, c.props.len())
     out
 }
 
 /// Moves every column offset in an index by `by` bytes.
-pub fn shift_offsets(mut index: std.bytes.Bytes, by: u64) {
-    for b in 0..index.len() / ENTRY { for c in 0..6u64 {
-        let at = b * ENTRY + 56 + c * 32
+pub fn shift_offsets(mut index: std.bytes.Bytes, by: u64, props: u64) {
+    let stride = entry_len(props)
+    for b in 0..index.len() / stride { for c in 0..PROP + props {
+        let at = b * stride + field_at(c)
         let old = std.bytes.load_u64_le(index, at)
         index.put_u64_le(at, old + by)
     } }

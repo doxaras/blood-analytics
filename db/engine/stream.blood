@@ -20,8 +20,16 @@ pub const SPLITS: u64 = 512
 @inline(always) pub fn key_country(k: u64) -> u64 { k & 255 }
 
 /// Which rows and columns to read. `to` is exclusive. `kinds` has 256 entries; `country` above 255
-/// means any.
-pub struct Scan { from: u64, to: u64, kinds: Vec<bool>, country: u64, users: UserSet, price: bool, dur: bool }
+/// means any. `only` lists (column, number) pairs that properties must have. `tag` is the column of one
+/// property to read along, or 0. `marks` are up to 8 more such pairs: a key then has, instead of the
+/// country, a bit for each pair that the event has. That can't go with a `country`.
+pub struct Scan {
+    from: u64, to: u64, kinds: Vec<bool>, country: u64, only: Vec<(u64, u64)>, marks: Vec<(u64, u64)>, users: UserSet,
+    price: bool, dur: bool, tag: u64,
+    /// Orders a user's events that only differ in their tag: the lowest `rank[tag]` is first. If empty,
+    /// the lowest tag is, which depends on which text arrived first.
+    rank: Vec<u32>,
+}
 
 /// The seed of the hash tables keyed by user. The server makes it random at start, so that nobody can
 /// send user numbers picked to collide.
@@ -86,7 +94,7 @@ pub fn user_set(t: Table, lists: Vec<Vec<u32>>, flip: bool) -> UserSet {
 }
 
 /// One block's matching events, those of partition `p` at `starts[p]..starts[p + 1]`.
-pub struct Shard { starts: Vec<u32>, keys: Vec<u64>, users: Vec<u32>, price: Vec<u32>, dur: Vec<u32> }
+pub struct Shard { starts: Vec<u32>, keys: Vec<u64>, users: Vec<u32>, price: Vec<u32>, dur: Vec<u32>, tag: Vec<u32> }
 
 /// The time just after the newest row: what "now" means for a lookback like `last=7d`.
 pub fn data_end(t: Table) -> u64 {
@@ -105,11 +113,11 @@ pub fn data_start(t: Table) -> u64 {
 @inline(always) priv fn split_of(user: u32) -> u64 { (hash32(user, SCAN_MUL) >> (32 - SPLIT_BITS)).to_u64() }
 
 /// A worker's buffers for one block.
-priv struct Rows { keys: Vec<u64>, users: Vec<u32>, price: Vec<u32>, dur: Vec<u32>, a: Vec<u32>, k: Vec<u8>, c: Vec<u8>, at: Vec<u32>, pick: Vec<u32> }
+priv struct Rows { keys: Vec<u64>, users: Vec<u32>, price: Vec<u32>, dur: Vec<u32>, tag: Vec<u32>, a: Vec<u32>, k: Vec<u8>, c: Vec<u8>, at: Vec<u32>, pick: Vec<u32> }
 
 priv fn new_rows() -> Rows {
     Rows {
-        keys: Vec.filled<u64>(BLOCK, 0), users: Vec.filled<u32>(BLOCK, 0), price: Vec.filled<u32>(BLOCK, 0), dur: Vec.filled<u32>(BLOCK, 0),
+        keys: Vec.filled<u64>(BLOCK, 0), users: Vec.filled<u32>(BLOCK, 0), price: Vec.filled<u32>(BLOCK, 0), dur: Vec.filled<u32>(BLOCK, 0), tag: Vec.filled<u32>(BLOCK, 0),
         a: Vec.filled<u32>(CHUNK, 0), k: Vec.filled<u8>(CHUNK, 0), c: Vec.filled<u8>(CHUNK, 0), at: Vec.filled<u32>(SPLITS, 0), pick: Vec.filled<u32>(CHUNK, 0),
     }
 }
@@ -136,6 +144,7 @@ priv fn read_block(t: Table, b: u64, s: Scan, mut r: Rows) -> u64 {
         chunk32(t, b, USER, k, mut r.users.items.slice_mut(at, at + CHUNK))
         if s.price { chunk32(t, b, PRICE, k, mut r.price.items.slice_mut(at, at + CHUNK)) }
         if s.dur { chunk32(t, b, DUR, k, mut r.dur.items.slice_mut(at, at + CHUNK)) }
+        if s.tag > 0 { chunk32(t, b, s.tag, k, mut r.tag.items.slice_mut(at, at + CHUNK)) }
         k = k + 1
     }
     n
@@ -180,6 +189,26 @@ priv fn gather(from: [u32], pick: [u32], mut out: [u32], to: u64) { for i in 0..
             }
             m = j
         }
+        for (col, id) in s.only {
+            if m == 0 { break }
+            chunk32(t, b, col, k, mut r.a)
+            let j: u64 = 0
+            for x in 0..m {
+                let i = r.pick[x]
+                r.pick[j] = i
+                j = j + (if r.a[i.to_u64()].to_u64() == id { 1u64 } else { 0u64 })
+            }
+            m = j
+        }
+        if m > 0 && s.marks.len() > 0 {
+            for i in 0..rows { r.c[i] = 0 }
+            for x in 0..s.marks.len() {
+                let (col, id) = s.marks[x]
+                let bit = (1u64 << x).to_u8()
+                chunk32(t, b, col, k, mut r.a)
+                for i in 0..rows { if r.a[i].to_u64() == id { r.c[i] = r.c[i] | bit } }
+            }
+        }
         if m > 0 {
             chunk32(t, b, USER, k, mut r.a)
             if !any_user {
@@ -200,6 +229,7 @@ priv fn gather(from: [u32], pick: [u32], mut out: [u32], to: u64) { for i in 0..
             }
             if s.price && m > 0 { chunk32(t, b, PRICE, k, mut r.a); gather(r.a, pick, mut r.price, out) }
             if s.dur && m > 0 { chunk32(t, b, DUR, k, mut r.a); gather(r.a, pick, mut r.dur, out) }
+            if s.tag > 0 && m > 0 { chunk32(t, b, s.tag, k, mut r.a); gather(r.a, pick, mut r.tag, out) }
             out = out + m
         }
         base = base + CHUNK
@@ -215,6 +245,7 @@ priv fn gather(from: [u32], pick: [u32], mut out: [u32], to: u64) { for i in 0..
     let users = Vec.filled<u32>(n, 0)
     let price = Vec.filled<u32>(if s.price { n } else { 0u64 }, 0)
     let dur = Vec.filled<u32>(if s.dur { n } else { 0u64 }, 0)
+    let tag = Vec.filled<u32>(if s.tag > 0 { n } else { 0u64 }, 0)
     for i in 0..n {
         let u = r.users[i]
         let p = split_of(u)
@@ -224,15 +255,16 @@ priv fn gather(from: [u32], pick: [u32], mut out: [u32], to: u64) { for i in 0..
         users[j] = u
         if s.price { price[j] = r.price[i] }
         if s.dur { dur[j] = r.dur[i] }
+        if s.tag > 0 { tag[j] = r.tag[i] }
     }
-    Shard { starts, keys, users, price, dur }
+    Shard { starts, keys, users, price, dur, tag }
 }
 
 priv fn all_of(kinds: [bool]) -> bool { let any = true; for k in kinds { any = any && k }; any }
 
 /// Whether every row of block `b` matches.
 pub fn whole(t: Table, b: u64, s: Scan, every_kind: bool) -> bool {
-    every_kind && s.country > 255 && zone(t, b, 0) >= s.from && zone(t, b, 1) < s.to && is_everyone(s.users)
+    every_kind && s.country > 255 && s.only.len() == 0 && s.marks.len() == 0 && zone(t, b, 0) >= s.from && zone(t, b, 1) < s.to && is_everyone(s.users)
 }
 
 /// Decodes block `b`'s matching rows: `r`'s first ones, as many as it returns.
@@ -243,7 +275,7 @@ priv fn read_matching(t: Table, b: u64, s: Scan, every_kind: bool, mut r: Rows) 
 /// Drops rows that tell retention nothing new: another event of a user in the same period, unless it
 /// is of kind `first`, and only if what stays is of a kind that counts as coming back. A block is in
 /// time order, so the earliest one stays. `seen` holds `user << 32 | period + 1`, one per slot.
-priv fn thin(mut r: Rows, n: u64, t: Thin, mut seen: [u64]) -> u64 {
+priv fn thin(mut r: Rows, n: u64, t: Thin, tagged: bool, mut seen: [u64]) -> u64 {
     for i in 0..seen.len() { seen[i] = 0 }
     let m: u64 = 0
     for i in 0..n {
@@ -256,6 +288,7 @@ priv fn thin(mut r: Rows, n: u64, t: Thin, mut seen: [u64]) -> u64 {
         if t.again > 255 || kind == t.again { seen[h] = mine }
         r.keys[m] = k
         r.users[m] = u
+        if tagged { r.tag[m] = r.tag[i] }
         m = m + 1
     }
     m
@@ -278,7 +311,7 @@ pub fn shards_thinned(t: Table, s: Scan, less: Option<Thin>) -> Vec<Shard> needs
         let i = claim(next)
         while i < ids.len() {
             let n = read_matching(t, ids[i], s, any, mut r)
-            if less is .Some(x) { n = thin(mut r, n, x, mut seen.view_of_mut()) }
+            if less is .Some(x) { n = thin(mut r, n, x, s.tag > 0, mut seen.view_of_mut()) }
             out.push((i, scatter(mut r, n, s)))
             i = claim(next)
         }
@@ -295,11 +328,11 @@ pub fn shards_thinned(t: Table, s: Scan, less: Option<Thin>) -> Vec<Shard> needs
 
 /// One partition's events, user by user: user `u` of `users` has those at `starts[u]..starts[u + 1]`.
 /// A worker reuses one of these for all its partitions.
-pub struct Grouped { users: u64, ids: Vec<u32>, starts: Vec<u32>, keys: Vec<u64>, price: Vec<u32>, dur: Vec<u32>, slot: Vec<u32>, table: Vec<u64>, seed: u64, at: Vec<u32> }
+pub struct Grouped { users: u64, ids: Vec<u32>, starts: Vec<u32>, keys: Vec<u64>, price: Vec<u32>, dur: Vec<u32>, tag: Vec<u32>, slot: Vec<u32>, table: Vec<u64>, seed: u64, at: Vec<u32> }
 
 pub fn Grouped.new() -> Grouped {
     Grouped {
-        users: 0, ids: Vec.new<u32>(), starts: Vec.new<u32>(), keys: Vec.new<u64>(), price: Vec.new<u32>(), dur: Vec.new<u32>(),
+        users: 0, ids: Vec.new<u32>(), starts: Vec.new<u32>(), keys: Vec.new<u64>(), price: Vec.new<u32>(), dur: Vec.new<u32>(), tag: Vec.new<u32>(),
         slot: Vec.new<u32>(), table: Vec.filled<u64>(1024, 0), seed: table_seed(), at: Vec.new<u32>(),
     }
 }
@@ -347,9 +380,10 @@ priv fn at_least32(mut v: Vec<u32>, n: u64) { if v.len() < n { v = Vec.filled<u3
     }
 }
 
-/// The same with a price and dur alongside, whichever there are.
-@overflow(wrap) priv fn place_more(x: Shard, lo: u64, slot: [u32], mut at: [u32], mut keys: [u64], mut price: [u32], mut dur: [u32]) {
+/// The same with a price, dur and tag alongside, whichever there are.
+@overflow(wrap) priv fn place_more(x: Shard, lo: u64, slot: [u32], mut at: [u32], mut keys: [u64], mut price: [u32], mut dur: [u32], mut tag: [u32]) {
     let paid = x.price.len() > 0
+    let tagged = x.tag.len() > 0
     let timed = x.dur.len() > 0
     for i in 0..slot.len() {
         let u = slot[i].to_u64()
@@ -358,6 +392,7 @@ priv fn at_least32(mut v: Vec<u32>, n: u64) { if v.len() < n { v = Vec.filled<u3
         keys[j] = x.keys[lo + i]
         if paid { price[j] = x.price[lo + i] }
         if timed { dur[j] = x.dur[lo + i] }
+        if tagged { tag[j] = x.tag[lo + i] }
     }
 }
 
@@ -369,6 +404,7 @@ priv fn at_least32(mut v: Vec<u32>, n: u64) { if v.len() < n { v = Vec.filled<u3
     if g.keys.len() < n { g.keys = Vec.filled<u64>(n + n / 4, 0) }
     if s.price { at_least32(mut g.price, n) }
     if s.dur { at_least32(mut g.dur, n) }
+    if s.tag > 0 { at_least32(mut g.tag, n) }
     // Partitions are much alike, so the table soon has the right size and stays that way.
     loop {
         if g.table.len() > 0 { let t = g.table.view_of_mut(); for i in 0..t.len() { t[i] = 0 } }
@@ -395,14 +431,15 @@ priv fn at_least32(mut v: Vec<u32>, n: u64) { if v.len() < n { v = Vec.filled<u3
         let lo = x.starts[p].to_u64()
         let m = x.starts[p + 1].to_u64() - lo
         let slot = g.slot.view_of()[base..base + m]
-        if s.price || s.dur { place_more(x, lo, slot, mut g.at.view_of_mut(), mut g.keys.view_of_mut(), mut g.price.view_of_mut(), mut g.dur.view_of_mut()) }
+        if s.price || s.dur || s.tag > 0 { place_more(x, lo, slot, mut g.at.view_of_mut(), mut g.keys.view_of_mut(), mut g.price.view_of_mut(), mut g.dur.view_of_mut(), mut g.tag.view_of_mut()) }
         else { place64(x.keys.view_of()[lo..lo + m], slot, mut g.at.view_of_mut(), mut g.keys.view_of_mut()) }
         base = base + m
     }
     for u in 0..g.users {
         let a = g.starts[u].to_u64()
         let b = g.starts[u + 1].to_u64()
-        if !in_order(g.keys.view_of()[a..b]) { sort_run(mut g, a, b, s) }
+        // An analysis by tag looks at a user's first event, so equal keys must be told apart too.
+        if !(if s.tag > 0 { rising(g.keys.view_of()[a..b]) } else { in_order(g.keys.view_of()[a..b]) }) { sort_run(mut g, a, b, s) }
     }
 }
 
@@ -412,15 +449,29 @@ priv fn at_least32(mut v: Vec<u32>, n: u64) { if v.len() < n { v = Vec.filled<u3
     ok
 }
 
+@inline(always) priv fn rising(k: [u64]) -> bool {
+    let ok = true
+    for i in 1..std.num.max(k.len(), 1) { ok = ok && k[i - 1] < k[i] }
+    ok
+}
+
 /// Puts one user's events in order.
 @inline(never) priv fn sort_run(mut g: Grouped, a: u64, b: u64, s: Scan) {
-    let v = Vec.with_capacity<(u64, u64)>(b - a)
-    for i in a..b { v.push((g.keys[i], ((if s.price { g.price[i] } else { 0u32 }).to_u64() << 32) | (if s.dur { g.dur[i] } else { 0u32 }).to_u64())) }
+    // The tag comes before price and dur, so that the order doesn't depend on whether those were read.
+    let v = Vec.with_capacity<(u64, u32, u64, u32)>(b - a)
+    for i in a..b {
+        let pay = if s.price { g.price[i] } else { 0u32 }
+        let took = if s.dur { g.dur[i] } else { 0u32 }
+        let tag = if s.tag > 0 { g.tag[i] } else { 0u32 }
+        v.push((g.keys[i], if s.rank.len() > 0 { s.rank[tag.to_u64()] } else { tag }, (pay.to_u64() << 32) | took.to_u64(), tag))
+    }
     v.sort()
     for i in a..b {
-        g.keys[i] = v[i - a].0
-        if s.price { g.price[i] = (v[i - a].1 >> 32).to_u32() }
-        if s.dur { g.dur[i] = (v[i - a].1 & 0xffffffff).to_u32() }
+        let (k, _, x, tag) = v[i - a]
+        g.keys[i] = k
+        if s.price { g.price[i] = (x >> 32).to_u32() }
+        if s.dur { g.dur[i] = (x & 0xffffffff).to_u32() }
+        if s.tag > 0 { g.tag[i] = tag }
     }
 }
 

@@ -5,19 +5,21 @@ namespace engine
 // segment; see `matches`.
 
 /// What every analysis is restricted to. `from`..`to` picks the events analysed, `within` picks the
-/// users, judged on all their events up to `now`.
-pub struct Scope { from: u64, to: u64, country: u64, within: Vec<Term>, now: u64 }
+/// users, judged on all their events up to `now`. `only`, `marks` and `rank` are as in `Scan`.
+pub struct Scope { from: u64, to: u64, country: u64, only: Vec<(u64, u64)>, within: Vec<Term>, marks: Vec<(u64, u64)>, rank: Vec<u32>, now: u64 }
 
-pub fn Scope.all(now: u64) -> Scope { Scope { from: 0, to: std.u64.MAX, country: 256, within: Vec.new<Term>(), now } }
+pub fn Scope.all(now: u64) -> Scope { 
+    Scope { from: 0, to: std.u64.MAX, country: 256, only: Vec.new<(u64, u64)>(), within: Vec.new<Term>(), marks: Vec.new<(u64, u64)>(), rank: Vec.new<u32>(), now }
+ }
 
 /// The rows and columns an analysis must read: events of `kinds` in the scope, by users in the segment.
 priv fn scan_for(t: Table, s: Scope, kinds: Vec<bool>, price: bool, dur: bool) -> Scan needs { std.tasks.Tasks } {
-    Scan { from: s.from, to: s.to, kinds: kinds.clone(), country: s.country, users: members(t, s), price, dur }
+    Scan { from: s.from, to: s.to, kinds: kinds.clone(), country: s.country, only: s.only.clone(), marks: Vec.new<(u64, u64)>(), users: members(t, s), price, dur, tag: 0, rank: s.rank.clone() }
 }
 
 /// What a segment's condition depends on, in each user's whole history.
 priv fn condition_scan(s: Scope, kinds: Vec<bool>, price: bool) -> Scan {
-    Scan { from: 0, to: s.now, kinds: kinds.clone(), country: 256, users: everyone(), price, dur: false }
+    Scan { from: 0, to: s.now, kinds: kinds.clone(), country: 256, only: Vec.new<(u64, u64)>(), marks: s.marks.clone(), users: everyone(), price, dur: false, tag: 0, rank: Vec.new<u32>() }
 }
 
 /// The users in the segment. Those without any event that the condition looks at are all alike, so
@@ -59,7 +61,11 @@ priv fn any_kind() -> Vec<bool> { Vec.filled<bool>(256, true) }
 
 // ---- Reports: metrics by a dimension ----
 
-@derive(Copy, std.Eq) pub enum Dimension { Total, Time(Period), Weekday, Country, Kind }
+@derive(Copy, std.Eq) pub enum Dimension {
+    Total, Time(Period), Weekday, Country, Kind,
+    /// By property `at`, whose numbers are below `texts`.
+    Prop { at: u64, texts: u64 },
+}
 
 @derive(Copy) pub struct Cell {
     events: u64, users: u64, sessions: u64, orders: u64, buyers: u64, revenue: u64, refunds: u64, duration: u64,
@@ -95,12 +101,13 @@ pub const SESSION_GAP_MS: u64 = 1800000
 /// durations only if `price` or `dur` asks for them, and sessions if `visits` does.
 pub fn report(t: Table, s: Scope, by: Dimension, kinds: Vec<bool>, price: bool, dur: bool, visits: bool) -> (Vec<(u64, Cell)>, Cell) needs { std.tasks.Tasks } {
     let scan = scan_for(t, s, kinds, price, dur)
+    if by is Dimension.Prop { at, .. } { scan.tag = PROP + at }
     let period = if by is Dimension.Time(p) { p } else { Period.Day }
     let days = Calendar.new(period, data_start(t), s.now)
     let timed = by is Dimension.Time(_)
     // Cells are numbered from `base`. They fit an array unless hours or days span many years.
     let base = if timed { period_index(data_start(t), period) } else { 0u64 }
-    let room = if timed { period_index(s.now, period) - base + 1 } else { match by { Dimension.Total => 1u64, Dimension.Weekday => 7, _ => 256 } }
+    let room = if timed { period_index(s.now, period) - base + 1 } else { match by { Dimension.Total => 1u64, Dimension.Weekday => 7, Dimension.Prop { texts, .. } => texts, _ => 256 } }
     let dense = room <= 65536
     // Without sessions the order of a user's events doesn't matter, and one pass over the rows will do.
     if !visits && dense { return report_unordered(t, scan, by, days, base, room) }
@@ -110,7 +117,7 @@ pub fn report(t: Table, s: Scope, by: Dimension, kinds: Vec<bool>, price: bool, 
         let g = Grouped.new()
         let small = Vec.filled<Cell>(if dense { room } else { 0u64 }, NO_CELL)
         // For dimensions other than time: one user's cells, and which of them are in use.
-        let mine = Vec.filled<Cell>(256, NO_CELL)
+        let mine = Vec.filled<Cell>(if timed { 0u64 } else { room }, NO_CELL)
         let used = Vec.new<u64>()
         let cells = Map.new<u64, Cell>()
         let total = NO_CELL
@@ -144,7 +151,7 @@ pub fn report(t: Table, s: Scope, by: Dimension, kinds: Vec<bool>, price: bool, 
                         bucket = j
                         add_event_to(mut here, kind, pay, took, starts)
                     } else if by != Dimension.Total {
-                        let j = match by { Dimension.Weekday => (at / DAY_MS + 3) % 7, Dimension.Country => key_country(k), _ => kind }
+                        let j = match by { Dimension.Weekday => (at / DAY_MS + 3) % 7, Dimension.Country => key_country(k), Dimension.Prop { .. } => g.tag[a + i].to_u64(), _ => kind }
                         if mine[j].events == 0 { used.push(j) }
                         add_event_to(mut mine[j], kind, pay, took, starts)
                     }
@@ -236,6 +243,7 @@ priv fn report_unordered(t: Table, scan: Scan, by: Dimension, days: Calendar, ba
                             Dimension.Weekday => (key_ts(k) / DAY_MS + 3) % 7,
                             Dimension.Country => key_country(k),
                             Dimension.Kind => kind,
+                            Dimension.Prop { .. } => r.tag[i].to_u64(),
                             _ => days.index(key_ts(k)) - base,
                         }
                     }
@@ -311,13 +319,42 @@ const NOT_YET: u64 = 18446744073709551615
 /// How many users reached each step, in order, within `window` ms of their first step, and for
 /// those who finished, the median ms it took (their first time through).
 pub fn funnel(t: Table, s: Scope, steps: Vec<u64>, window: u64) -> (Vec<u64>, Option<u64>) needs { std.tasks.Tasks } {
+    let (reached, times) = funnel_by(t, s, steps, window, 0, 1)
+    (reached, median(times))
+}
+
+/// Times of property number `v` are in a list as `v << TIME_BITS | ms`.
+const TIME_BITS: u64 = 44
+
+/// The same for each of a property's numbers below `texts`, if `tag` is its column and not 0. A user
+/// counts under the property of their first event that is a first step.
+pub fn funnel_split(t: Table, s: Scope, steps: Vec<u64>, window: u64, tag: u64, texts: u64) -> Vec<(u64, Vec<u64>, Option<u64>)> needs { std.tasks.Tasks } {
+    let (reached, times) = funnel_by(t, s, steps, window, tag, texts)
+    let all = Vec.new<u64>()
+    for l in times { for x in l { all.push(x) } }
+    all.sort()
+    let n = steps.len()
+    let at: u64 = 0
+    let out = Vec.new<(u64, Vec<u64>, Option<u64>)>()
+    for v in 0..texts {
+        let end = at + reached[v * n + n - 1]
+        if reached[v * n] > 0 {
+            out.push((v, reached.slice(v * n, v * n + n), if end > at { .Some(all[at + (end - at) / 2] & ((1u64 << TIME_BITS) - 1)) } else { .None }))
+        }
+        at = end
+    }
+    out
+}
+
+priv fn funnel_by(t: Table, s: Scope, steps: Vec<u64>, window: u64, tag: u64, texts: u64) -> (Vec<u64>, Vec<Vec<u64>>) needs { std.tasks.Tasks } {
     let scan = scan_for(t, s, only(steps), false, false)
+    scan.tag = tag
     let parts = shards(t, scan)
     let n = steps.len()
     let next = std.sync.Atomic.new<u64>(0)
     let results = std.tasks.par_map(workers(), { _w =>
         let g = Grouped.new()
-        let reached = Vec.filled<u64>(n, 0)
+        let reached = Vec.filled<u64>(n * texts, 0)
         let times = Vec.new<u64>()
         // `start[l]` is the latest first step from which step `l` has been reached in time.
         let start = Vec.filled<u64>(n, NOT_YET)
@@ -330,6 +367,8 @@ pub fn funnel(t: Table, s: Scope, steps: Vec<u64>, window: u64) -> (Vec<u64>, Op
                 let keys = g.keys.view_of()[a..b]
                 for l in 0..n { start[l] = NOT_YET }
                 let done = false
+                let v: u64 = 0
+                if tag > 0 { for i in 0..keys.len() { if key_kind(keys[i]) == steps[0] { v = g.tag[a + i].to_u64(); break } } }
                 for k in keys {
                     let at = key_ts(k)
                     let kind = key_kind(k)
@@ -341,37 +380,49 @@ pub fn funnel(t: Table, s: Scope, steps: Vec<u64>, window: u64) -> (Vec<u64>, Op
                         if l == 0 { start[0] = at } else if start[l - 1] != NOT_YET && at - start[l - 1] <= window {
                             start[l] = start[l - 1]
                         } else { continue }
-                        if l == n - 1 && !done { done = true; times.push(at - start[l]) }
+                        if l == n - 1 && !done { done = true; times.push((v << TIME_BITS) | (at - start[l])) }
                     }
                 }
-                for l in 0..n { if start[l] != NOT_YET { reached[l] = reached[l] + 1 } }
+                for l in 0..n { if start[l] != NOT_YET { reached[v * n + l] = reached[v * n + l] + 1 } }
             }
             p = claim(next)
         }
         (reached, times)
     })
-    let reached = Vec.filled<u64>(n, 0)
+    let reached = Vec.filled<u64>(n * texts, 0)
     let times = Vec.new<Vec<u64>>()
     for (r, v) in move results {
-        for l in 0..n { reached[l] = reached[l] + r[l] }
+        for l in 0..n * texts { reached[l] = reached[l] + r[l] }
         times.push(move v)
     }
-    (reached, median(times))
+    (reached, times)
 }
 
 // ---- Retention ----
 
-/// A cohort: the period its users first did `first`, its size, and how many of them did `again`
+/// A cohort: the property number its users are split by (or 0), the period they first did `first`, its size, and how many of them did `again`
 /// 1, 2, ... periods later.
-pub struct Cohort { period: u64, size: u64, back: Vec<u64> }
+pub struct Cohort { value: u64, period: u64, size: u64, back: Vec<u64> }
 
 /// `first` and `again` above 255 mean any event. `periods` is at most 60. Cohorts are those whose
 /// first event is in the scope's time range; returns are counted wherever they are.
-pub fn retention(t: Table, s: Scope, by: Period, periods: u64, first: u64, again: u64) -> Vec<Cohort> needs { std.tasks.Tasks } {
+pub fn retention(t: Table, s: Scope, by: Period, periods: u64, first: u64, again: u64) -> Vec<Cohort> needs { std.tasks.Tasks } { retention_split(t, s, by, periods, first, again, 0, 1) }
+
+/// How many counters `retention_split` needs, per worker.
+pub fn retention_cells(t: Table, s: Scope, by: Period, periods: u64, texts: u64) -> u64 {
+    (period_index(s.now, by) - period_index(data_start(t), by) + 1) * (periods + 1) * texts
+}
+
+/// The same, split by the property that a user's first event has, if `tag` is its column and not 0.
+/// The property's numbers are below `texts`.
+pub fn retention_split(t: Table, s: Scope, by: Period, periods: u64, first: u64, again: u64, tag: u64, texts: u64) -> Vec<Cohort> needs { std.tasks.Tasks } {
     let kinds = if first > 255 || again > 255 { any_kind() } else { only([first, again]) }
-    let wide = Scope { from: 0, to: s.now, country: s.country, within: s.within.clone(), now: s.now }
+    let wide = Scope { from: 0, to: s.now, country: s.country, only: s.only.clone(), within: s.within.clone(), marks: s.marks.clone(), rank: s.rank.clone(), now: s.now }
     let scan = scan_for(t, wide, kinds, false, false)
-    let parts = shards_thinned(t, scan, .Some(Thin { days: Calendar.new(by, data_start(t), s.now), first, again }))
+    scan.tag = tag
+    // Events of kind `first` are never thinned out, so the one whose property counts is still there. If
+    // any event may come first, one of two at the same moment could go, and which one is up to chance.
+    let parts = shards_thinned(t, scan, if tag > 0 && first > 255 { .None } else { .Some(Thin { days: Calendar.new(by, data_start(t), s.now), first, again }) })
     let days = Calendar.new(by, data_start(t), s.now)
     let base = period_index(data_start(t), by)
     let cohorts = period_index(s.now, by) - base + 1
@@ -380,7 +431,7 @@ pub fn retention(t: Table, s: Scope, by: Period, periods: u64, first: u64, again
     let results = std.tasks.par_map(workers(), { _w =>
         let g = Grouped.new()
         // A row per cohort: its size, then how many came back after 1, 2, ... periods.
-        let counts = Vec.filled<u32>(cohorts * wide_row, 0)
+        let counts = Vec.filled<u32>(texts * cohorts * wide_row, 0)
         let p = claim(next)
         while p < SPLITS {
             group(mut g, parts, p, scan)
@@ -391,13 +442,16 @@ pub fn retention(t: Table, s: Scope, by: Period, periods: u64, first: u64, again
                 let began = NOT_YET
                 let cohort: u64 = 0
                 let mask: u64 = 0
-                for k in keys {
+                let v: u64 = 0
+                for i in 0..keys.len() {
+                    let k = keys[i]
                     let kind = key_kind(k)
                     if began == NOT_YET {
                         if first > 255 || kind == first {
                             began = key_ts(k)
                             if began < s.from || began >= s.to { break }
                             cohort = days.index(began)
+                            if tag > 0 { v = g.tag[a + i].to_u64() }
                         }
                     } else if again > 255 || kind == again {
                         let later = days.index(key_ts(k)) - cohort
@@ -405,7 +459,7 @@ pub fn retention(t: Table, s: Scope, by: Period, periods: u64, first: u64, again
                     }
                 }
                 if began != NOT_YET && began >= s.from && began < s.to {
-                    let row = (cohort - base) * wide_row
+                    let row = (v * cohorts + cohort - base) * wide_row
                     counts[row] = counts[row] + 1
                     mask = mask >> 1
                     while mask != 0 {
@@ -420,10 +474,10 @@ pub fn retention(t: Table, s: Scope, by: Period, periods: u64, first: u64, again
         counts
     })
     let out = Vec.new<Cohort>()
-    for c in 0..cohorts {
+    for c in 0..texts * cohorts {
         let sums = Vec.filled<u64>(wide_row, 0)
         for r in results { for l in 0..wide_row { sums[l] = sums[l] + r[c * wide_row + l].to_u64() } }
-        if sums[0] > 0 { out.push(Cohort { period: base + c, size: sums[0], back: sums.slice(1, wide_row) }) }
+        if sums[0] > 0 { out.push(Cohort { value: c / cohorts, period: base + c % cohorts, size: sums[0], back: sums.slice(1, wide_row) }) }
     }
     out
 }
@@ -667,9 +721,9 @@ priv fn score(buyers: [(u64, u64, u64)], recency: [u64], least: [u64]) -> Vec<Rf
 
 /// `(matching users, all users, revenue from the matching ones)`, over users with events in scope.
 pub fn segment(t: Table, s: Scope) -> (u64, u64, u64) needs { std.tasks.Tasks } {
-    let any = Scan { from: s.from, to: s.to, kinds: any_kind(), country: s.country, users: everyone(), price: false, dur: false }
+    let any = Scan { from: s.from, to: s.to, kinds: any_kind(), country: s.country, only: s.only.clone(), marks: Vec.new<(u64, u64)>(), users: everyone(), price: false, dur: false, tag: 0, rank: Vec.new<u32>() }
     let all = count_users(t, any)
-    if s.from > 0 || s.to < s.now || s.country <= 255 {
+    if s.from > 0 || s.to < s.now || s.country <= 255 || s.only.len() > 0 {
         let (_, sum) = report(t, s, Dimension.Total, any_kind(), true, false, false)
         return (sum.users, all, sum.revenue)
     }

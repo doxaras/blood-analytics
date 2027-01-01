@@ -28,12 +28,12 @@ priv layer Routes(): http.Exchange {
 /// move them all, and rows can't be deleted.
 const MAX_AHEAD_MS: u64 = 86400000
 
-priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>) -> http.Response needs { std.sys.Clock } {
-    let rows = engine.from_row_binary(req.body_bytes()) ?? return http.Response.text(400u16, "body must be whole RowBinary rows with ts before 2100\n")
-    let n = rows.kind.len()
+priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, props: u64) -> http.Response needs { std.sys.Clock } {
+    let rows = engine.read_rows(req.body_bytes(), props) catch { engine.BadRows { what } => return http.Response.text(400u16, "${what}\n") }
+    let n = rows.rows.kind.len()
     if n == 0 { return http.Response.text(400u16, "no rows\n") }
     let limit = (std.time.wall_ns() / 1000000).to_u64() + MAX_AHEAD_MS
-    for i in 0..n { if engine.u64_at(rows.ts, i) > limit { return http.Response.text(400u16, "ts is more than a day ahead of the server's clock\n") } }
+    for i in 0..n { if engine.u64_at(rows.rows.ts, i) > limit { return http.Response.text(400u16, "ts is more than a day ahead of the server's clock\n") } }
     let id: Option<engine.BatchId> = if req.header("Idempotency-Key") is .Some(k) { .Some(engine.BatchId.of(std.bytes.of_str(k))) } else { .None }
     let done = std.sync.Channel.new<Reply>(1)
     defer std.sync.Channel.release(move done)
@@ -47,6 +47,7 @@ priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>) -> http.Response 
     }
     match (try done.recv()) {
         .Ok(Reply.Stored) => http.Response.text(200u16, "stored ${n}\n"),
+        .Ok(Reply.TooManyTexts) => http.Response.text(400u16, "a property would have more than ${engine.MAX_TEXTS - 1} different texts\n"),
         .Ok(Reply.Duplicate) => http.Response.text(200u16, "duplicate\n"),
         _ => http.Response.text(503u16, "not confirmed; retry with the same Idempotency-Key\n"),
     }
@@ -56,14 +57,14 @@ priv fn respond(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) 
     try { http.Response.text(200u16, query(live, q, text)?) } catch { QueryError { what } => http.Response.text(400u16, "${what}\n") }
 }
 
-priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>): http.WorkerHandler
+priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>, props: u64): http.WorkerHandler
     needs { std.tasks.Tasks, std.sys.Clock }
 {
     // Queries run one at a time. Limit how many wait, to keep most workers for inserts.
     let queued: std.sync.Semaphore = std.sync.Semaphore.new(16)
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(match meta.route_id {
-            INSERT => insert(req, jobs),
+            INSERT => insert(req, jobs, props),
             QUERY => {
                 let q: Option<u64> = try std.num.parse_u64(req.param(0) ?? "")
                 match q {
@@ -98,6 +99,7 @@ priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
     let lock = engine.lock_dir(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let db = engine.Db.open(dir, std.u64.MAX)?
+    let props = db.dict.names.len()
     let live = std.sync.Shared.new_mutex<Live>(Live.of(db)?)
     defer std.sync.Shared.release_mutex_with(move live, |move l: Live| { l.close() })
     let jobs = std.sync.Channel.new<Job>(WORKERS)
@@ -121,7 +123,7 @@ priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
     let done = std.sync.Channel.new<Option<engine.Packs>>(1)
     defer std.sync.Channel.release(move done)
     let broken = std.sync.Atomic.new<bool>(false)
-    provide { http.SseHub.None, Work(jobs, live) } {
+    provide { http.SseHub.None, Work(jobs, live, props) } {
         scope {
             let committer = fork { if hand.try_recv() is .Ok(mine) { commit_loop(move mine, jobs, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) } }
             let sealer = fork { seal_loop(dir, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) }

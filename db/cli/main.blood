@@ -23,7 +23,7 @@ priv fn gen(dir: str, rows: u64) needs { std.os.Libc, std.tasks.Tasks, std.sys.F
         for i in 0..packs.len() {
             let first = at == 0 && i == 0
             let index = packs[i].index.clone()
-            engine.shift_offsets(mut index, written)
+            engine.shift_offsets(mut index, written, 0)
             append(dir, "data.pak", packs[i].data, first)?
             append(dir, "index.pak", index, first)?
             written = written + packs[i].data.len()
@@ -106,27 +106,32 @@ priv fn sql(t: engine.Table, file: str, runs: u64) needs { std.os.Libc, std.task
 
 /// Packs RowBinary rows from `file` into a new database in `dir`.
 priv fn pack(dir: str, file: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
-    let rows = engine.from_row_binary(std.sys.Fs.read(file)?) ?? fail engine.DbError { what: "bad rows" }
     let lock = engine.lock_dir(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let db = engine.Db.open(dir, std.u64.MAX)?
-    db.append(rows)?
+    let body = std.sys.Fs.read(file)?
+    let batch = engine.read_rows(body, db.dict.names.len()) catch { engine.BadRows { what } => fail engine.DbError { what } }
+    db.append(db.take(batch) ?? fail engine.DbError { what: "a property has too many different texts" })?
     db.seal()?
 }
 
-priv fn journeys(users: u64, days: u64, spread: bool) -> engine.Chunk {
+/// `how` may contain "spread" and "mobile".
+priv fn journeys(users: u64, days: u64, how: Vec<str>) -> engine.Batch {
     let c = engine.gen_journeys(users, days, 7)
-    if spread { engine.spread_users(c) } else { c }
+    if how.contains("spread") { c = engine.spread_users(c) }
+    if how.contains("mobile") { engine.mobile(c) } else { engine.Batch.plain(c) }
 }
 
 /// A new database of made-up user journeys, for trying the analytics.
-priv fn story(dir: str, users: u64, days: u64, spread: bool) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+priv fn story(dir: str, users: u64, days: u64, how: Vec<str>) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
     if users < 1 || users > 2000000 || days < 1 || days > 365 { fail engine.DbError { what: "story takes 1 to 2000000 users and 1 to 365 days" } }
     let lock = engine.lock_dir(dir)?
     defer std.sys.Fs.close_quiet(move lock)
+    if how.contains("mobile") { let names = Vec.new<str>(); for s in engine.MOBILE { names.push(s.clone()) }; engine.create(dir, names)? }
     let db = engine.Db.open(dir, std.u64.MAX)?
     if engine.Db.rows(db) > 0 { fail engine.DbError { what: "${dir} already has rows" } }
-    let rows = journeys(users, days, spread)
+    let batch = journeys(users, days, how)
+    let rows = db.take(batch) ?? fail engine.DbError { what: "too many texts" }
     let n = rows.kind.len()
     let at: u64 = 0
     while at < n {
@@ -140,8 +145,8 @@ priv fn story(dir: str, users: u64, days: u64, spread: bool) needs { std.os.Libc
 
 /// The same journeys as `story` as RowBinary on stdout, straight from the generator, for another
 /// database to load.
-priv fn story_rows(users: u64, days: u64, spread: bool) needs { std.os.Libc } fails { std.os.Errno } {
-    std.os.write_raw_all(1, engine.to_row_binary(journeys(users, days, spread)))?
+priv fn story_rows(users: u64, days: u64, how: Vec<str>) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.write_raw_all(1, engine.write_rows(journeys(users, days, how)))?
 }
 
 /// Runs one analytics command over a database that no server has open. Rows still only in the log
@@ -154,10 +159,11 @@ priv fn analytics(dir: str, command: str) needs { std.os.Libc, std.tasks.Tasks, 
     defer std.sys.Fs.close_quiet(move lock)
     let db = engine.Db.open(dir, std.u64.MAX)?
     db.seal()?
+    let props = db.dict.names.len()
     let index = std.sys.Fs.read("${dir}/index.pak") catch { std.sys.IoError { .. } => Vec.new<u8>() }
     let data = if db.packs.data_len > 0 { std.os.mmap_ro("${dir}/data.pak")? } else { std.ReadMap.empty() }
     defer { let _ = try std.ReadMap.close(move data) }
-    std.os.write_raw_all(1, engine.run_analytics(engine.table_of(data.view_of(), index.view_of()), command)?)?
+    std.os.write_raw_all(1, engine.run_analytics_with(engine.table_with_props(data.view_of(), index.view_of(), index.len() / engine.entry_len(props), data.view_of(), props), db.dict, command)?)?
 }
 
 priv fn bench(t: engine.Table, runs: u64, dir: str) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
@@ -176,24 +182,33 @@ priv fn bench(t: engine.Table, runs: u64, dir: str) needs { std.os.Libc, std.tas
 }
 
 priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.Overflow, std.sys.IoError, engine.DbError, engine.AnalyticsError } {
-    // Made-up users are numbered from 0, or with "spread" all over the u32 range.
-    let spread = a.len() > 1 && a[a.len() - 1] == "spread"
-    let n = if spread { a.len() - 1 } else { a.len() }
-    if n == 4 && a[0] == "story" { story(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?, spread)?; return }
-    if n == 3 && a[0] == "story-rows" { story_rows(std.num.parse_u64(a[1])?, std.num.parse_u64(a[2])?, spread)?; return }
+    if a.len() >= 2 && a[0] == "create" {
+        let lock = engine.lock_dir(a[1])?
+        defer std.sys.Fs.close_quiet(move lock)
+        engine.create(a[1], a.slice(2, a.len()))?
+        return
+    }
+    // Made-up users are numbered from 0, or with "spread" all over the u32 range. "mobile" adds properties.
+    let n = a.len()
+    while n > 0 && (a[n - 1] == "spread" || a[n - 1] == "mobile") { n = n - 1 }
+    let how = a.slice(n, a.len())
+    if n == 4 && a[0] == "story" { story(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?, how)?; return }
+    if n == 3 && a[0] == "story-rows" { story_rows(std.num.parse_u64(a[1])?, std.num.parse_u64(a[2])?, how)?; return }
     if a.len() == 2 && a[0] == "verify" { verify(a[1])?; return }
     if a.len() == 5 && a[0] == "ingest" { ingest(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?)?; return }
     if a.len() == 3 && a[0] == "gen" { gen(a[1], std.num.parse_u64(a[2])?)?; return }
     if a.len() == 2 && a[0] == "rowbinary" { rowbinary(std.num.parse_u64(a[1])?)?; return }
     if a.len() == 3 && a[0] == "pack" { pack(a[1], a[2])?; return }
-    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE | story DIR USERS DAYS [spread] | story-rows USERS DAYS [spread] | analytics DIR COMMAND\n")?; return }
+    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE | create DIR [PROPERTY...] | story DIR USERS DAYS [spread] [mobile] | story-rows USERS DAYS [spread] [mobile] | analytics DIR COMMAND\n")?; return }
     if a[0] == "analytics" { analytics(a[1], a[2])?; return }
     let data = std.os.mmap_ro("${a[1]}/data.pak")?
     defer { let _ = try std.ReadMap.close(move data) }
     let index = std.os.mmap_ro("${a[1]}/index.pak")?
     defer { let _ = try std.ReadMap.close(move index) }
-    if a[0] == "sql" { sql(engine.table_of(data.view_of(), index.view_of()), a[3], std.num.parse_u64(a[2])?)?; return }
-    bench(engine.table_of(data.view_of(), index.view_of()), std.num.parse_u64(a[2])?, a[3])?
+    let props = engine.props_in(a[1])?
+    let t = engine.table_with_props(data.view_of(), index.view_of(), index.len() / engine.entry_len(props), data.view_of(), props)
+    if a[0] == "sql" { sql(t, a[3], std.num.parse_u64(a[2])?)?; return }
+    bench(t, std.num.parse_u64(a[2])?, a[3])?
 }
 
 pub fn main() -> u8 {

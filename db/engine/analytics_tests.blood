@@ -192,7 +192,7 @@ test "retention, sessions, rfm and segments match a walk over each user" {
         for (_, g) in rfm(t, Scope.all(now)) { buying = buying + g.users; paid = paid + g.revenue }
         assert buying == buyers && paid == money
         let scope = Scope.all(now)
-        scope.within = [Term.Did { kind: PURCHASE, least: 1, days: 0 }, Term.Did { kind: REFUND, least: 1, days: 0 }, Term.Not, Term.And, Term.Spent { least: 20000, days: 14 }, Term.Or]
+        scope.within = [Term.Did { kind: PURCHASE, least: 1, days: 0, mark: 0 }, Term.Did { kind: REFUND, least: 1, days: 0, mark: 0 }, Term.Not, Term.And, Term.Spent { least: 20000, days: 14 }, Term.Or]
         let (got, all, _) = segment(t, scope)
         assert got == hit && hit > 0 && got < all
         assert say(t, "segment (did purchase and not did refund) or spent >= 20000 in 14d")
@@ -529,5 +529,191 @@ test "retention counts only the kinds asked for, as a walk does" {
                 }
             }
         }
+    }
+}
+
+// ---- Properties ----
+
+priv fn say_with(t: Table, d: Dict, line: str) -> str needs { std.tasks.Tasks } { run_analytics_with(t, d, line) catch { AnalyticsError { what } => "! ${what}" } }
+
+priv fn text_at(b: Batch, p: u64, i: u64) -> str { let id = u32_at(b.rows.props[p], i).to_u64(); if id == 0 { "(none)" } else { b.texts[p].keys_view()[id].clone() } }
+
+test "properties: filters, breakdowns and conditions match a walk" {
+    // Times are rounded so that many events tie, and a third of the rows come late, in other blocks.
+    let all = mobile(gen_journeys(4000, 70, 55))
+    let n = all.rows.kind.len()
+    let order = Vec.new<u64>()
+    for i in 0..n { if i % 3 != 0 { order.push(i) } }
+    for i in 0..n { if i % 3 == 0 { order.push(i) } }
+    let c = empty_chunk()
+    for _ in 0..3u64 { c.props.push(std.bytes.Bytes.new()) }
+    let ks: [u8] = all.rows.kind.view_of()
+    let cs: [u8] = all.rows.country.view_of()
+    for i in order {
+        c.ts.push_u64_le(u64_at(all.rows.ts, i) / 60000 * 60000); c.user.push_u32_le(u32_at(all.rows.user, i)); c.kind.push_byte(ks[i]); c.country.push_byte(cs[i])
+        c.dur.push_u32_le(u32_at(all.rows.dur, i)); c.price.push_u32_le(u32_at(all.rows.price, i))
+        for p in 0..3u64 { c.props[p].push_u32_le(u32_at(all.rows.props[p], i)) }
+    }
+    let b = Batch { rows: c.clone(), texts: all.texts.clone() }
+    let d = Dict.new(["platform", "app_version", "campaign"])
+    d.texts = b.texts.clone()
+    // Blocks of a part each, packed like blocks that arrived one after the other.
+    let index = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < n {
+        let pk = encode(sort_rows(slice_rows(c, at, std.num.min(at + 20000, n))), data.len())
+        index.push_bytes(pk.index)
+        data.push_bytes(pk.data)
+        at = at + 20000
+    }
+    let t = table_with_props(data, index, index.len() / entry_len(3), data, 3)
+    assert t.rows == n
+    for x in 0..blocks(t) { assert block_ok(t, x) }
+
+    // Reports by each property, and filtered by one.
+    let kc: [u8] = c.kind.view_of()
+    provide { std.tasks.PoolTasks } {
+        for p in 0..3u64 {
+            let seen = Map.new<str, (u64, u64)>()
+            let users = Set.new<(str, u32)>()
+            let of = Map.new<str, u64>()
+            for i in 0..n {
+                let name = text_at(b, p, i)
+                let (e, m) = seen.lookup(name) ?? (0u64, 0u64)
+                seen.insert(name.clone(), (e + 1, m + (if kc[i].to_u64() == PURCHASE { u32_at(c.price, i).to_u64() } else { 0u64 })))
+                if users.insert((name.clone(), u32_at(c.user, i))) { of.insert(name.clone(), (of.lookup(name) ?? 0) + 1) }
+            }
+            let names = seen.keys_view().to_vec()
+            names.sort()
+            let want = "${d.names[p]}\tevents\tusers\trevenue\n"
+            for name in names { let (e, m) = seen.lookup(name) ?? (0u64, 0u64); want.push("${name}\t${e}\t${of.lookup(name) ?? 0}\t${m}\n") }
+            assert say_with(t, d, "report events,users,revenue by ${d.names[p]}").starts_with("${want}total\t${n}\t")
+            // The grouping path has to agree, and so does asking for one text at a time.
+            let sessions = say_with(t, d, "report events,users,revenue,sessions by ${d.names[p]}")
+            for name in names {
+                let (e, m) = seen.lookup(name) ?? (0u64, 0u64)
+                let line = "${e}\t${of.lookup(name) ?? 0}\t${m}"
+                assert sessions.contains("\n${name}\t${line}\t")
+                let text = if name == "(none)" { "" } else { name.clone() }
+                assert say_with(t, d, "report events,users,revenue ${d.names[p]}=\"${text}\"") == "range\tevents\tusers\trevenue\ntotal\t${line}\n"
+            }
+        }
+        // Two filters at once, with a time range.
+        let hit: u64 = 0
+        let from = BASE_MS + 20 * DAY_MS
+        for i in 0..n { if text_at(b, 0, i) == "ios" && text_at(b, 1, i) == "5.3" && u64_at(c.ts, i) >= from { hit = hit + 1 } }
+        assert hit > 0 && say_with(t, d, "report events platform=ios app_version=5.3 from=2025-12-21") == "range\tevents\ntotal\t${hit}\n"
+
+        // Users by campaign of their signup: as a condition, as a retention split and as a funnel split.
+        // A user signs up once here, so walking the rows is enough.
+        let came = Map.new<str, u64>()
+        for i in 0..n { if kc[i].to_u64() == SIGNUP { let name = text_at(b, 2, i); came.insert(name.clone(), (came.lookup(name) ?? 0) + 1) } }
+        let split = say_with(t, d, "retention period=month periods=1 first=signup by campaign")
+        let steps = say_with(t, d, "funnel signup>cart by campaign")
+        for name in came.keys_view() {
+            let people = came.lookup(name) ?? 0
+            let text = if name == "(none)" { "" } else { name.clone() }
+            let got = say_with(t, d, "segment did signup with campaign=\"${text}\"")
+            assert got.starts_with("users\tof\tpercent\trevenue\n${people}\t")
+            let sum: u64 = 0
+            for l in split.split("\n") { if l.starts_with("${name}\t") { sum = sum + (std.num.parse_u64(l.split("\t")[2]) ?? 0) } }
+            assert sum == people
+            assert steps.contains("\n${name}\t1\tsignup\t${people}\t100.00\t100.00\n")
+        }
+        // Platforms never change for a user here, so splitting equals filtering, line by line.
+        for q in ["funnel view>cart>purchase within=1d", "retention period=week periods=6 first=signup", "retention period=week periods=3"] {
+            let joined = say_with(t, d, "${q} by platform")
+            for name in ["android", "ios", "web"] {
+                let mine = ""
+                for l in joined.split("\n") { if l.starts_with("${name}\t") { let rest: view str = l[name.len() + 1..]; mine.push("${rest}\n") } }
+                let alone = say_with(t, d, "${q} platform=${name}")
+                assert alone.ends_with("\n${mine}") && mine.len() > 0
+            }
+        }
+        // `with` needs one event to have both, not two events to have one each.
+        let both = Set.new<u32>()
+        for i in 0..n { if kc[i].to_u64() == CART && text_at(b, 0, i) == "ios" && text_at(b, 1, i) == "5.2" { let _ = both.insert(u32_at(c.user, i)) } }
+        assert both.len() > 0 && say_with(t, d, "segment did cart with platform=ios with app_version=5.2").contains("\n${both.len()}\t")
+        // Sessions, paths and rfm take the filter too.
+        for q in ["sessions", "paths", "rfm"] { assert say_with(t, d, "${q} platform=web") != say_with(t, d, q) && !say_with(t, d, "${q} platform=web").starts_with("!") }
+        for q in ["report events platform=ios platform=web", "report events platform=ios platform=ios", "segment did cart with platform=ios with platform=web", "report events platform=oss", "report events color=red", "funnel view>cart by country", "retention by nothing", "segment did cart with platform", "segment did cart with color=red", "report events campaign=\"x", "metrics platform=ios"] { assert say_with(t, d, q).starts_with("! ") }
+        assert say_with(t, d, "properties") == "property\tdifferent_texts\nplatform\t3\napp_version\t40\ncampaign\t6\n"
+        assert say(t, "report events by platform").starts_with("! ")
+    }
+}
+
+test "properties: neither ties nor arrival order change an answer, over several blocks" {
+    // Few users and whole hours, so that many users have two events of a kind at once with different texts.
+    let n = BLOCK * 2 + 5000
+    let there = empty_chunk()
+    there.props.push(std.bytes.Bytes.new())
+    let back = there.clone()
+    let counts = Vec.filled<u64>(4, 0)
+    let buyers = Set.new<u32>()
+    for x in 0..2u64 { for j in 0..n {
+        let i = if x == 0 { j } else { n - 1 - j }
+        let r = mix64(i + 9)
+        let user = (r % 9000).to_u32()
+        let kind = if r >> 20 & 3 == 0 { PURCHASE } else { 0u64 }
+        let text = (r >> 32) % 4
+        if x == 0 {
+            counts[text] = counts[text] + 1
+            if text == 2 && kind == PURCHASE { let _ = buyers.insert(user) }
+        }
+        let c = empty_chunk()
+        c.ts.push_u64_le(BASE_MS + i / 300 * 3600000)
+        c.user.push_u32_le(user)
+        c.kind.push_byte(kind.to_u8())
+        c.country.push_byte((user % 5).to_u8())
+        c.dur.push_u32_le(1)
+        c.price.push_u32_le(if kind == PURCHASE { 100u32 } else { 0u32 })
+        c.props.push(std.bytes.Bytes.new())
+        c.props[0].push_u32_le(text.to_u32())
+        if x == 0 { add_rows(mut there, c) } else { add_rows(mut back, c) }
+    } }
+    let d = Dict.new(["tier"])
+    for s in ["a", "b", "c"] { d.texts[0].insert(s.clone(), d.texts[0].len().to_u32()) }
+    let a = encode(sort_rows(there), 0)
+    let b = encode(sort_rows(back), 0)
+    let t = table_with_props(a.data, a.index, a.index.len() / entry_len(1), a.data, 1)
+    let u = table_with_props(b.data, b.index, b.index.len() / entry_len(1), b.data, 1)
+    assert blocks(t) == 3
+    // The same rows once more, had the texts arrived as c, b, a.
+    let e = Dict.new(["tier"])
+    for s in ["c", "b", "a"] { e.texts[0].insert(s.clone(), e.texts[0].len().to_u32()) }
+    let other = there.clone()
+    other.props[0] = std.bytes.Bytes.new()
+    for i in 0..n { let x = u32_at(there.props[0], i); other.props[0].push_u32_le(if x == 0 { 0u32 } else { 4 - x }) }
+    let w = encode(sort_rows(other), 0)
+    let v = table_with_props(w.data, w.index, w.index.len() / entry_len(1), w.data, 1)
+    provide { std.tasks.PoolTasks } {
+        assert say_with(t, d, "report events by tier") == "tier\tevents\n(none)\t${counts[0]}\na\t${counts[1]}\nb\t${counts[2]}\nc\t${counts[3]}\ntotal\t${n}\n"
+        for q in ["report events,users,sessions by tier", "funnel view>purchase by tier", "retention period=day periods=5 by tier",
+                  "retention period=day periods=5 first=view by tier", "retention period=day periods=5 first=purchase return=view by tier",
+                  "segment did purchase with tier=a and not did view with tier=b in 3d", "sessions tier=c", "paths tier=c", "rfm tier=c"] {
+            let x = say_with(t, d, q)
+            assert !x.starts_with("!") && x == say_with(u, d, q)
+            // Nor do the numbers that the texts happened to get.
+            assert x == say_with(v, e, q)
+        }
+        // A session belongs to the same tier whatever else is asked about it.
+        let plain = say_with(t, d, "report sessions by tier").split("\n")
+        let more = say_with(t, d, "report sessions,revenue,avg_duration by tier").split("\n")
+        for i in 1..plain.len() - 1 { assert more[i].starts_with("${plain[i]}\t") }
+        // Splitting by what is filtered gives that one part.
+        let whole = say_with(t, d, "retention period=day periods=5 tier=b").split("\n")
+        let part = say_with(t, d, "retention period=day periods=5 by tier tier=b").split("\n")
+        assert whole.len() == part.len() && whole.len() > 3
+        for i in 1..whole.len() - 1 { assert part[i] == "b\t${whole[i]}" }
+        // A filter on a segment narrows who is looked at, and what is added up.
+        let someone = Set.new<u32>()
+        let paid: u64 = 0
+        for i in 0..n { if u32_at(there.props[0], i) == 2 {
+            let _ = someone.insert(u32_at(there.user, i))
+            paid = paid + u32_at(there.price, i).to_u64()
+        } }
+        let got = say_with(t, d, "segment tier=b did purchase with tier=b")
+        assert got.contains("\n${buyers.len()}\t${someone.len()}\t") && got.ends_with("\t${paid}\n")
     }
 }

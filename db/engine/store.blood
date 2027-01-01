@@ -14,6 +14,8 @@ pub struct Chunk {
     country: std.bytes.Bytes,
     dur: std.bytes.Bytes,
     price: std.bytes.Bytes,
+    /// For each property a number per row, 4 bytes wide; see props.blood.
+    props: Vec<std.bytes.Bytes>,
 }
 
 @overflow(wrap) pub fn mix64(x: u64) -> u64 {
@@ -34,7 +36,7 @@ pub fn gen_chunk(from: u64, to: u64, total: u64) -> Chunk {
     let c = Chunk {
         ts: std.bytes.Bytes.with_capacity(n * 8), user: std.bytes.Bytes.with_capacity(n * 4),
         kind: std.bytes.Bytes.with_capacity(n), country: std.bytes.Bytes.with_capacity(n),
-        dur: std.bytes.Bytes.with_capacity(n * 4), price: std.bytes.Bytes.with_capacity(n * 4),
+        dur: std.bytes.Bytes.with_capacity(n * 4), price: std.bytes.Bytes.with_capacity(n * 4), props: Vec.new<std.bytes.Bytes>(),
     }
     for i in from..to {
         let r = mix64(i)
@@ -66,6 +68,7 @@ pub fn slice_rows(c: Chunk, lo: u64, hi: u64) -> Chunk {
     out.ts.push_bytes(c.ts.view_of()[lo * 8..hi * 8]); out.user.push_bytes(c.user.view_of()[lo * 4..hi * 4])
     out.kind.push_bytes(c.kind.view_of()[lo..hi]); out.country.push_bytes(c.country.view_of()[lo..hi])
     out.dur.push_bytes(c.dur.view_of()[lo * 4..hi * 4]); out.price.push_bytes(c.price.view_of()[lo * 4..hi * 4])
+    for x in c.props { let b = std.bytes.Bytes.new(); b.push_bytes(x.view_of()[lo * 4..hi * 4]); out.props.push(b) }
     out
 }
 
@@ -91,11 +94,15 @@ pub fn from_row_binary(d: [u8]) -> Option<Chunk> {
     let c = empty_chunk()
     for i in 0..d.len() / ROW {
         let p = i * ROW
-        let ts = std.bytes.load_u64_le(d, p)
-        if ts >= MAX_TS { return .None }
-        c.ts.push_u64_le(ts); c.user.push_u32_le(std.bytes.load_u32_le(d, p + 8))
-        c.kind.push_byte(d[p + 12]); c.country.push_byte(d[p + 13])
-        c.dur.push_u32_le(std.bytes.load_u32_le(d, p + 14)); c.price.push_u32_le(std.bytes.load_u32_le(d, p + 18))
+        if std.bytes.load_u64_le(d, p) >= MAX_TS { return .None }
+        push_fixed(mut c, d, p)
     }
     .Some(c)
+}
+
+/// Adds the six fixed columns of the row at `d[p..]`.
+@inline(always) pub fn push_fixed(mut c: Chunk, d: [u8], p: u64) {
+    c.ts.push_u64_le(std.bytes.load_u64_le(d, p)); c.user.push_u32_le(std.bytes.load_u32_le(d, p + 8))
+    c.kind.push_byte(d[p + 12]); c.country.push_byte(d[p + 13])
+    c.dur.push_u32_le(std.bytes.load_u32_le(d, p + 14)); c.price.push_u32_le(std.bytes.load_u32_le(d, p + 18))
 }
