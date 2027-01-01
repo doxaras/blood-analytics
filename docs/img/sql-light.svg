@@ -1,0 +1,165 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 742" width="900" height="742" role="img" aria-label="How many times faster Blood is than ClickHouse on 28 SQL queries" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+<rect width="900" height="742" rx="8" fill="#ffffff"/>
+<text x="20.0" y="30.0" fill="#191919" text-anchor="start" font-size="17" font-weight="600">28 SQL queries on 100M rows: how many times faster Blood is</text>
+<text x="20.0" y="50.0" fill="#666666" text-anchor="start">Left of the dashed line ClickHouse is faster. Each step to the right is twice as fast.</text>
+<circle cx="26" cy="68" r="5" fill="#257de0"/>
+<text x="38.0" y="72.5" fill="#191919" text-anchor="start">Linux, Intel Xeon (c7i.4xlarge)</text>
+<circle cx="273.0" cy="68" r="5" fill="#f47230"/>
+<text x="285.0" y="72.5" fill="#191919" text-anchor="start">Linux, Graviton4 (c8g.4xlarge)</text>
+<path d="M470.0 88V712" stroke="#e6e6e6"/>
+<text x="470.0" y="729.0" fill="#666666" text-anchor="middle" font-size="12">1/16</text>
+<path d="M524.3 88V712" stroke="#e6e6e6"/>
+<text x="524.3" y="729.0" fill="#666666" text-anchor="middle" font-size="12">1/8</text>
+<path d="M578.6 88V712" stroke="#e6e6e6"/>
+<text x="578.6" y="729.0" fill="#666666" text-anchor="middle" font-size="12">1/4</text>
+<path d="M632.9 88V712" stroke="#e6e6e6"/>
+<text x="632.9" y="729.0" fill="#666666" text-anchor="middle" font-size="12">1/2</text>
+<path d="M687.1 88V712" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="687.1" y="729.0" fill="#666666" text-anchor="middle" font-size="12">1x</text>
+<path d="M741.4 88V712" stroke="#e6e6e6"/>
+<text x="741.4" y="729.0" fill="#666666" text-anchor="middle" font-size="12">2x</text>
+<path d="M795.7 88V712" stroke="#e6e6e6"/>
+<text x="795.7" y="729.0" fill="#666666" text-anchor="middle" font-size="12">4x</text>
+<path d="M850.0 88V712" stroke="#e6e6e6"/>
+<text x="850.0" y="729.0" fill="#666666" text-anchor="middle" font-size="12">8x</text>
+<text x="20.0" y="105.0" fill="#666666" text-anchor="start" font-size="11.5">Q1</text>
+<text x="48.0" y="105.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT count() FROM events WHERE dur &gt; 30000</text>
+<path d="M772.5 101H792.2" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="792.2" cy="101" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="772.5" cy="101" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="127.0" fill="#666666" text-anchor="start" font-size="11.5">Q2</text>
+<text x="48.0" y="127.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT sum(price) FROM events WHERE kind = 3</text>
+<path d="M736.4 123H752.6" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="752.6" cy="123" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="736.4" cy="123" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="149.0" fill="#666666" text-anchor="start" font-size="11.5">Q3</text>
+<text x="48.0" y="149.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT country, count(), sum(price), max(dur) FROM events GRO…</text>
+<path d="M679.0 145H696.9" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="679.0" cy="145" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="696.9" cy="145" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="171.0" fill="#666666" text-anchor="start" font-size="11.5">Q4</text>
+<text x="48.0" y="171.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT count(), sum(price) FROM events WHERE ts &gt;= 1765411200…</text>
+<path d="M805.7 167H823.6" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="805.7" cy="167" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="823.6" cy="167" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="193.0" fill="#666666" text-anchor="start" font-size="11.5">Q5</text>
+<text x="48.0" y="193.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT user, count() AS c, sum(price) FROM events GROUP BY us…</text>
+<path d="M737.5 189H742.1" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="742.1" cy="189" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="737.5" cy="189" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="215.0" fill="#666666" text-anchor="start" font-size="11.5">Q6</text>
+<text x="48.0" y="215.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT uniqExact(user) FROM events WHERE kind = 3</text>
+<path d="M726.3 211H752.2" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="752.2" cy="211" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="726.3" cy="211" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="237.0" fill="#666666" text-anchor="start" font-size="11.5">Q7</text>
+<text x="48.0" y="237.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT kind, quantileExact(0.99)(dur) FROM events GROUP BY ki…</text>
+<path d="M748.5 233H771.4" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="771.4" cy="233" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="748.5" cy="233" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="259.0" fill="#666666" text-anchor="start" font-size="11.5">Q8</text>
+<text x="48.0" y="259.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT intDiv(ts, 3600000) AS h, count(), sum(price) FROM eve…</text>
+<path d="M779.8 255H810.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="810.0" cy="255" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="779.8" cy="255" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="281.0" fill="#666666" text-anchor="start" font-size="11.5">N1</text>
+<text x="48.0" y="281.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT count(), sum(dur), min(price), max(price), avg(dur) FR…</text>
+<path d="M506.8 277H507.6" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="506.8" cy="277" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="507.6" cy="277" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="303.0" fill="#666666" text-anchor="start" font-size="11.5">N2</text>
+<text x="48.0" y="303.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT country, kind, count(), avg(price) FROM events GROUP B…</text>
+<path d="M693.4 299H713.2" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="693.4" cy="299" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="713.2" cy="299" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="325.0" fill="#666666" text-anchor="start" font-size="11.5">N3</text>
+<text x="48.0" y="325.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT user, uniqExact(country) AS c FROM events WHERE dur &gt; …</text>
+<path d="M704.8 321H705.2" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="705.2" cy="321" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="704.8" cy="321" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="347.0" fill="#666666" text-anchor="start" font-size="11.5">N4</text>
+<text x="48.0" y="347.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT intDiv(ts, 86400000) AS d, uniqExact(user) FROM events…</text>
+<path d="M797.7 343H805.2" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="797.7" cy="343" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="805.2" cy="343" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="369.0" fill="#666666" text-anchor="start" font-size="11.5">N5</text>
+<text x="48.0" y="369.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT ts, user, price FROM events WHERE country = 7 AND pric…</text>
+<path d="M674.7 365H702.7" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="702.7" cy="365" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="674.7" cy="365" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="391.0" fill="#666666" text-anchor="start" font-size="11.5">N6</text>
+<text x="48.0" y="391.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT count() FROM events WHERE price * 2 &gt; dur + 50000 AND …</text>
+<path d="M679.7 387H687.5" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="687.5" cy="387" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="679.7" cy="387" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="413.0" fill="#666666" text-anchor="start" font-size="11.5">N7</text>
+<text x="48.0" y="413.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT intDiv(dur, 1000) AS b, count() FROM events GROUP BY b…</text>
+<path d="M682.4 409H692.1" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="692.1" cy="409" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="682.4" cy="409" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="435.0" fill="#666666" text-anchor="start" font-size="11.5">N8</text>
+<text x="48.0" y="435.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT user, sum(price) AS s FROM events WHERE ts &gt;= 17654112…</text>
+<path d="M753.9 431H769.4" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="753.9" cy="431" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="769.4" cy="431" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="457.0" fill="#666666" text-anchor="start" font-size="11.5">N9</text>
+<text x="48.0" y="457.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT country, sumIf(price, kind = 3) / count() AS r, quanti…</text>
+<path d="M757.3 453H772.7" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="757.3" cy="453" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="772.7" cy="453" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="479.0" fill="#666666" text-anchor="start" font-size="11.5">N10</text>
+<text x="48.0" y="479.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT user, kind, count() AS c FROM events GROUP BY user, ki…</text>
+<path d="M690.7 475H697.6" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="697.6" cy="475" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="690.7" cy="475" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="501.0" fill="#666666" text-anchor="start" font-size="11.5">N11</text>
+<text x="48.0" y="501.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT price, count() AS c FROM events GROUP BY price ORDER B…</text>
+<path d="M823.0 497H834.0" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="823.0" cy="497" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="834.0" cy="497" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="523.0" fill="#666666" text-anchor="start" font-size="11.5">N12</text>
+<text x="48.0" y="523.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT max(ts), min(ts), count() FROM events WHERE user = 123…</text>
+<path d="M664.0 519H683.6" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="683.6" cy="519" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="664.0" cy="519" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="545.0" fill="#666666" text-anchor="start" font-size="11.5">H1</text>
+<text x="48.0" y="545.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT kind, sum(dur) AS s, max(price) FROM events WHERE coun…</text>
+<path d="M697.5 541H700.4" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="700.4" cy="541" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="697.5" cy="541" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="567.0" fill="#666666" text-anchor="start" font-size="11.5">H2</text>
+<text x="48.0" y="567.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT intDiv(ts, 60000) AS m, count() AS c FROM events WHERE…</text>
+<path d="M681.5 563H713.8" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="713.8" cy="563" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="681.5" cy="563" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="589.0" fill="#666666" text-anchor="start" font-size="11.5">H3</text>
+<text x="48.0" y="589.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT country, uniqExact(user) AS u, avg(dur) FROM events WH…</text>
+<path d="M768.4 585H784.8" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="784.8" cy="585" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="768.4" cy="585" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="611.0" fill="#666666" text-anchor="start" font-size="11.5">H4</text>
+<text x="48.0" y="611.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT user % 1000 AS g, sum(price * dur) AS s FROM events GR…</text>
+<path d="M670.8 607H685.5" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="685.5" cy="607" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="670.8" cy="607" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="633.0" fill="#666666" text-anchor="start" font-size="11.5">H5</text>
+<text x="48.0" y="633.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT user, max(ts) - min(ts) AS span FROM events WHERE kind…</text>
+<path d="M698.7 629H702.2" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="702.2" cy="629" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="698.7" cy="629" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="655.0" fill="#666666" text-anchor="start" font-size="11.5">H6</text>
+<text x="48.0" y="655.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT ts, user, dur FROM events WHERE kind != 0 ORDER BY dur…</text>
+<path d="M659.7 651H689.4" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="689.4" cy="651" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="659.7" cy="651" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="677.0" fill="#666666" text-anchor="start" font-size="11.5">H7</text>
+<text x="48.0" y="677.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT quantileExact(0.9)(price - dur) FROM events WHERE coun…</text>
+<path d="M759.4 673H781.8" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="781.8" cy="673" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="759.4" cy="673" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="20.0" y="699.0" fill="#666666" text-anchor="start" font-size="11.5">H8</text>
+<text x="48.0" y="699.0" fill="#191919" text-anchor="start" font-size="11.5">SELECT countIf(price &gt; dur), sumIf(dur, price &gt; dur), avg(pri…</text>
+<path d="M601.3 695H612.4" stroke="#e6e6e6" stroke-width="3"/>
+<circle cx="612.4" cy="695" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="601.3" cy="695" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+</svg>

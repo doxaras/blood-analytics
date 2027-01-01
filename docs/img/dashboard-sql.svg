@@ -1,0 +1,213 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1028 674" width="1028" height="674" font-family="Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="13.5">
+<rect width="100%" height="100%" rx="10" fill="#191919"/><path d="M0 34V10a10 10 0 0 1 10-10H1018a10 10 0 0 1 10 10V34z" fill="#2b2b2b"/><circle cx="18" cy="17.0" r="5.5" fill="#ff5f57"/><circle cx="36" cy="17.0" r="5.5" fill="#febc2e"/><circle cx="54" cy="17.0" r="5.5" fill="#28c840"/>
+<text x="514" y="21.5" text-anchor="middle" fill="#9c9c9c" font-family="system-ui, sans-serif" font-size="12.5">out/dash 8123: a SQL query</text>
+<rect x="72.80" y="174.00" width="428.40" height="1.00" fill="#303030"/>
+<rect x="576.80" y="174.00" width="436.80" height="1.00" fill="#303030"/>
+<rect x="896.00" y="243.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="904.40" y="228.00" width="8.90" height="18.50" fill="#338ced"/>
+<rect x="946.40" y="243.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="954.80" y="228.00" width="8.90" height="18.50" fill="#338ced"/>
+<rect x="996.80" y="243.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="72.80" y="261.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="240.80" y="261.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="249.20" y="255.00" width="8.40" height="9.50" fill="#338ced"/>
+<rect x="257.60" y="250.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="266.00" y="248.25" width="8.40" height="16.25" fill="#338ced"/>
+<rect x="274.40" y="255.00" width="8.40" height="9.50" fill="#338ced"/>
+<rect x="282.80" y="259.50" width="8.40" height="5.00" fill="#338ced"/>
+<rect x="459.20" y="257.25" width="8.40" height="7.25" fill="#338ced"/>
+<rect x="467.60" y="252.75" width="8.40" height="11.75" fill="#338ced"/>
+<rect x="476.00" y="248.25" width="8.40" height="16.25" fill="#338ced"/>
+<rect x="484.40" y="250.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="492.80" y="257.25" width="8.40" height="7.25" fill="#338ced"/>
+<rect x="896.00" y="246.00" width="17.30" height="18.50" fill="#338ced"/>
+<rect x="912.80" y="252.75" width="8.40" height="11.75" fill="#338ced"/>
+<rect x="946.40" y="246.00" width="17.30" height="18.50" fill="#338ced"/>
+<rect x="963.20" y="252.75" width="8.40" height="11.75" fill="#338ced"/>
+<rect x="996.80" y="246.00" width="8.90" height="18.50" fill="#338ced"/>
+<rect x="1005.20" y="250.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="72.80" y="264.00" width="8.90" height="18.50" fill="#338ced"/>
+<rect x="81.20" y="268.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="89.60" y="273.00" width="8.40" height="9.50" fill="#338ced"/>
+<rect x="98.00" y="279.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="215.60" y="277.50" width="8.40" height="5.00" fill="#338ced"/>
+<rect x="224.00" y="270.75" width="8.40" height="11.75" fill="#338ced"/>
+<rect x="232.40" y="268.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="240.80" y="264.00" width="50.90" height="18.50" fill="#338ced"/>
+<rect x="291.20" y="266.25" width="8.40" height="16.25" fill="#338ced"/>
+<rect x="299.60" y="270.75" width="8.40" height="11.75" fill="#338ced"/>
+<rect x="308.00" y="277.50" width="8.40" height="5.00" fill="#338ced"/>
+<rect x="425.60" y="279.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="434.00" y="270.75" width="16.80" height="11.75" fill="#338ced"/>
+<rect x="450.80" y="264.00" width="50.90" height="18.50" fill="#338ced"/>
+<rect x="887.60" y="275.25" width="8.40" height="7.25" fill="#338ced"/>
+<rect x="896.00" y="264.00" width="25.70" height="18.50" fill="#338ced"/>
+<rect x="938.00" y="275.25" width="8.40" height="7.25" fill="#338ced"/>
+<rect x="946.40" y="264.00" width="25.70" height="18.50" fill="#338ced"/>
+<rect x="988.40" y="275.25" width="8.40" height="7.25" fill="#338ced"/>
+<rect x="996.80" y="264.00" width="17.30" height="18.50" fill="#338ced"/>
+<rect x="72.80" y="282.00" width="34.10" height="18.50" fill="#338ced"/>
+<rect x="106.40" y="286.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="114.80" y="291.00" width="8.40" height="9.50" fill="#338ced"/>
+<rect x="123.20" y="295.50" width="8.40" height="5.00" fill="#338ced"/>
+<rect x="190.40" y="293.25" width="8.40" height="7.25" fill="#338ced"/>
+<rect x="198.80" y="291.00" width="8.40" height="9.50" fill="#338ced"/>
+<rect x="207.20" y="282.00" width="118.10" height="18.50" fill="#338ced"/>
+<rect x="324.80" y="288.75" width="8.40" height="11.75" fill="#338ced"/>
+<rect x="333.20" y="293.25" width="8.40" height="7.25" fill="#338ced"/>
+<rect x="400.40" y="297.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="408.80" y="291.00" width="8.40" height="9.50" fill="#338ced"/>
+<rect x="417.20" y="286.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="425.60" y="282.00" width="76.10" height="18.50" fill="#338ced"/>
+<rect x="887.60" y="282.00" width="34.10" height="18.50" fill="#338ced"/>
+<rect x="921.20" y="284.25" width="8.40" height="16.25" fill="#338ced"/>
+<rect x="938.00" y="282.00" width="34.10" height="18.50" fill="#338ced"/>
+<rect x="971.60" y="284.25" width="8.40" height="16.25" fill="#338ced"/>
+<rect x="988.40" y="282.00" width="25.70" height="18.50" fill="#338ced"/>
+<rect x="72.80" y="300.00" width="59.30" height="18.50" fill="#338ced"/>
+<rect x="131.60" y="304.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="140.00" y="309.00" width="8.40" height="9.50" fill="#338ced"/>
+<rect x="148.40" y="313.50" width="8.40" height="5.00" fill="#338ced"/>
+<rect x="156.80" y="315.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="165.20" y="311.25" width="8.40" height="7.25" fill="#338ced"/>
+<rect x="173.60" y="304.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="182.00" y="300.00" width="168.50" height="18.50" fill="#338ced"/>
+<rect x="350.00" y="304.50" width="8.40" height="14.00" fill="#338ced"/>
+<rect x="358.40" y="311.25" width="8.40" height="7.25" fill="#338ced"/>
+<rect x="366.80" y="315.75" width="8.40" height="2.75" fill="#338ced"/>
+<rect x="375.20" y="313.50" width="8.40" height="5.00" fill="#338ced"/>
+<rect x="383.60" y="309.00" width="8.40" height="9.50" fill="#338ced"/>
+<rect x="392.00" y="302.25" width="8.40" height="16.25" fill="#338ced"/>
+<rect x="400.40" y="300.00" width="101.30" height="18.50" fill="#338ced"/>
+<rect x="887.60" y="300.00" width="126.50" height="18.50" fill="#338ced"/>
+<rect x="72.80" y="318.00" width="428.90" height="18.50" fill="#338ced"/>
+<rect x="879.20" y="318.00" width="134.90" height="18.50" fill="#338ced"/>
+<rect x="72.80" y="336.00" width="428.90" height="18.50" fill="#338ced"/>
+<rect x="879.20" y="336.00" width="134.90" height="18.50" fill="#338ced"/>
+<rect x="72.80" y="354.00" width="428.40" height="1.00" fill="#474747"/>
+<rect x="576.80" y="354.00" width="436.80" height="1.00" fill="#474747"/>
+<text x="22.40" y="61.50" textLength="126.00" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">blood-analytics</text>
+<text x="165.20" y="61.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#0aac23">●</text>
+<text x="182.00" y="61.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">live</text>
+<text x="224.00" y="61.50" textLength="16.80" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">on</text>
+<text x="249.20" y="61.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">port</text>
+<text x="291.20" y="61.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">8123</text>
+<text x="795.20" y="61.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef">last</text>
+<text x="837.20" y="61.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">5</text>
+<text x="854.00" y="61.50" textLength="58.80" lengthAdjust="spacingAndGlyphs" fill="#efefef">minutes</text>
+<text x="921.20" y="61.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">·</text>
+<text x="938.00" y="61.50" textLength="25.20" lengthAdjust="spacingAndGlyphs" fill="#efefef">all</text>
+<text x="971.60" y="61.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">kinds</text>
+<text x="22.40" y="97.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">Rows</text>
+<text x="64.40" y="97.50" textLength="50.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">stored</text>
+<text x="215.60" y="97.50" textLength="50.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">Rows/s</text>
+<text x="408.80" y="97.50" textLength="75.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">Batches/s</text>
+<text x="602.00" y="97.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">Rows</text>
+<text x="644.00" y="97.50" textLength="25.20" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">per</text>
+<text x="677.60" y="97.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">disk</text>
+<text x="719.60" y="97.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">flush</text>
+<text x="795.20" y="97.50" textLength="58.80" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">Repeats</text>
+<text x="862.40" y="97.50" textLength="58.80" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">ignored</text>
+<text x="22.40" y="115.50" textLength="84.00" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">15,809,381</text>
+<text x="215.60" y="115.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">277K</text>
+<text x="408.80" y="115.50" textLength="16.80" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">20</text>
+<text x="602.00" y="115.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">13.8K</text>
+<text x="795.20" y="115.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">0</text>
+<text x="22.40" y="169.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">Rows</text>
+<text x="64.40" y="169.50" textLength="50.40" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">stored</text>
+<text x="123.20" y="169.50" textLength="25.20" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">per</text>
+<text x="156.80" y="169.50" textLength="50.40" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">second</text>
+<text x="425.60" y="169.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">last</text>
+<text x="467.60" y="169.50" textLength="16.80" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">60</text>
+<text x="492.80" y="169.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">s</text>
+<text x="526.40" y="169.50" textLength="50.40" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">Events</text>
+<text x="585.20" y="169.50" textLength="16.80" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">by</text>
+<text x="610.40" y="169.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">time</text>
+<text x="946.40" y="169.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">each</text>
+<text x="988.40" y="169.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">5</text>
+<text x="1005.20" y="169.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">s</text>
+<text x="30.80" y="187.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">500K</text>
+<text x="526.40" y="187.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">2.00M</text>
+<text x="56.00" y="349.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">0</text>
+<text x="560.00" y="349.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">0</text>
+<text x="72.80" y="385.50" textLength="16.80" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">60</text>
+<text x="98.00" y="385.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">s</text>
+<text x="114.80" y="385.50" textLength="25.20" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">ago</text>
+<text x="476.00" y="385.50" textLength="25.20" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">now</text>
+<text x="576.80" y="385.50" textLength="25.20" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">4.3</text>
+<text x="610.40" y="385.50" textLength="25.20" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">min</text>
+<text x="644.00" y="385.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">back</text>
+<text x="912.80" y="385.50" textLength="50.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">newest</text>
+<text x="971.60" y="385.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">event</text>
+<text x="22.40" y="421.50" textLength="50.40" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">SELECT</text>
+<text x="81.20" y="421.50" textLength="67.20" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">country,</text>
+<text x="156.80" y="421.50" textLength="67.20" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">count(),</text>
+<text x="232.40" y="421.50" textLength="134.40" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">uniqExact(user),</text>
+<text x="375.20" y="421.50" textLength="84.00" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">avg(price)</text>
+<text x="467.60" y="421.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">FROM</text>
+<text x="509.60" y="421.50" textLength="50.40" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">events</text>
+<text x="568.40" y="421.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">WHERE</text>
+<text x="618.80" y="421.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">kind</text>
+<text x="660.80" y="421.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">=</text>
+<text x="677.60" y="421.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">6</text>
+<text x="694.40" y="421.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">GROUP</text>
+<text x="744.80" y="421.50" textLength="16.80" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">BY</text>
+<text x="770.00" y="421.50" textLength="58.80" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">country</text>
+<text x="837.20" y="421.50" textLength="16.80" lengthAdjust="spacingAndGlyphs" fill="#efefef" font-weight="700">O…</text>
+<text x="870.80" y="421.50" textLength="16.80" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">12</text>
+<text x="896.00" y="421.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">rows</text>
+<text x="938.00" y="421.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">·</text>
+<text x="954.80" y="421.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">21.5</text>
+<text x="996.80" y="421.50" textLength="16.80" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">ms</text>
+<text x="30.80" y="439.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">0</text>
+<text x="64.40" y="439.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">49973</text>
+<text x="131.60" y="439.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">42743</text>
+<text x="198.80" y="439.50" textLength="151.20" lengthAdjust="spacingAndGlyphs" fill="#efefef">49864.599323634764</text>
+<text x="30.80" y="457.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">1</text>
+<text x="64.40" y="457.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">20633</text>
+<text x="131.60" y="457.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">18657</text>
+<text x="207.20" y="457.50" textLength="142.80" lengthAdjust="spacingAndGlyphs" fill="#efefef">50014.67716764406</text>
+<text x="30.80" y="475.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">2</text>
+<text x="64.40" y="475.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">15806</text>
+<text x="131.60" y="475.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">14480</text>
+<text x="198.80" y="475.50" textLength="151.20" lengthAdjust="spacingAndGlyphs" fill="#efefef">49997.561748703025</text>
+<text x="30.80" y="493.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">3</text>
+<text x="64.40" y="493.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">13338</text>
+<text x="131.60" y="493.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">12319</text>
+<text x="207.20" y="493.50" textLength="142.80" lengthAdjust="spacingAndGlyphs" fill="#efefef">49747.19178287599</text>
+<text x="30.80" y="511.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">4</text>
+<text x="64.40" y="511.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">11674</text>
+<text x="131.60" y="511.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">10824</text>
+<text x="207.20" y="511.50" textLength="142.80" lengthAdjust="spacingAndGlyphs" fill="#efefef">49831.50813774199</text>
+<text x="30.80" y="529.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">5</text>
+<text x="64.40" y="529.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">10788</text>
+<text x="131.60" y="529.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#efefef">10013</text>
+<text x="207.20" y="529.50" textLength="142.80" lengthAdjust="spacingAndGlyphs" fill="#efefef">50091.29838709677</text>
+<text x="30.80" y="547.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">6</text>
+<text x="72.80" y="547.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef">9813</text>
+<text x="140.00" y="547.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef">9131</text>
+<text x="207.20" y="547.50" textLength="142.80" lengthAdjust="spacingAndGlyphs" fill="#efefef">50193.15489656578</text>
+<text x="30.80" y="565.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">7</text>
+<text x="72.80" y="565.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef">9185</text>
+<text x="140.00" y="565.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef">8617</text>
+<text x="198.80" y="565.50" textLength="151.20" lengthAdjust="spacingAndGlyphs" fill="#efefef">49982.697441480675</text>
+<text x="30.80" y="583.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">8</text>
+<text x="72.80" y="583.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef">8570</text>
+<text x="140.00" y="583.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef">8053</text>
+<text x="198.80" y="583.50" textLength="151.20" lengthAdjust="spacingAndGlyphs" fill="#efefef">49975.799066511085</text>
+<text x="30.80" y="601.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#efefef">9</text>
+<text x="72.80" y="601.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef">7972</text>
+<text x="140.00" y="601.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#efefef">7481</text>
+<text x="207.20" y="601.50" textLength="142.80" lengthAdjust="spacingAndGlyphs" fill="#efefef">50201.51505268439</text>
+<text x="22.40" y="619.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">…</text>
+<text x="39.20" y="619.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">2</text>
+<text x="56.00" y="619.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">more</text>
+<text x="98.00" y="619.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">rows</text>
+<text x="22.40" y="655.50" textLength="25.20" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">esc</text>
+<text x="56.00" y="655.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">back</text>
+<text x="114.80" y="655.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">/</text>
+<text x="131.60" y="655.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">edit</text>
+<text x="173.60" y="655.50" textLength="42.00" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">query</text>
+<text x="240.80" y="655.50" textLength="8.40" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">q</text>
+<text x="257.60" y="655.50" textLength="33.60" lengthAdjust="spacingAndGlyphs" fill="#9c9c9c">quit</text>
+</svg>

@@ -1,0 +1,15 @@
+25381748 events from 2000000 users over 90 days
+ClickHouse 26.12.13.5 (25381748 rows)
+
+answers: 104/104 match
+
+median ms of 7 runs, ClickHouse's fastest formulation on each table
+                        Blood   by time   by user  by part.   by kind     lead  ClickHouse's best
+report by month           8.0      92.6      52.1      62.0      47.6    5.93x  events_by_kind, groupBitmap
+funnel, 3 steps          34.3      98.0      67.0      62.2      78.5    1.82x  events_partitioned, all kinds, in order
+funnel on a segment      15.9      65.8      44.4      28.2      32.5    1.77x  events_partitioned, semi-join
+retention                28.4      76.8      49.4      35.9      66.7    1.26x  events_partitioned, bit masks, in order
+sessions                 47.7     139.0     105.5      87.6     126.7    1.84x  events_partitioned, arrays, in order
+paths                    41.8      95.6      60.0      46.1      85.3    1.10x  events_partitioned, arrays, in order
+rfm                      16.6      67.5      63.1      52.5      43.9    2.65x  events_by_kind, windows
+segment                  18.3      64.6      45.1      25.8      31.6    1.41x  events_partitioned, all kinds, in order

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 556" width="900" height="556" role="img" aria-label="Architecture: HTTP workers pass inserts to one committer, which writes the log; a sealer packs rows into blocks; queries read blocks and new rows" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8a8a8a"/></marker></defs>
+<rect width="900" height="556" rx="8" fill="#191919"/>
+<rect x="150" y="16" width="200" height="46" rx="7" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.3"/>
+<text x="250.0" y="35.5" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Apps</text>
+<text x="250.0" y="52.5" text-anchor="middle" fill="#a8a8a8" font-size="12">send events</text>
+<rect x="550" y="16" width="200" height="46" rx="7" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.3"/>
+<text x="650.0" y="35.5" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">People, dashboard</text>
+<text x="650.0" y="52.5" text-anchor="middle" fill="#a8a8a8" font-size="12">ask questions</text>
+<rect x="20" y="112" width="860" height="268" rx="10" fill="#222222" stroke="#4a4a4a"/>
+<text x="34" y="134" text-anchor="start" fill="#a8a8a8" font-size="12.5" font-weight="600">out/server: one process</text>
+<rect x="150" y="146" width="600" height="48" rx="7" fill="#1b2f47" stroke="#338ced" stroke-width="1.3"/>
+<text x="450.0" y="166.5" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">HTTP workers</text>
+<text x="450.0" y="183.5" text-anchor="middle" fill="#a8a8a8" font-size="12">check and decode requests</text>
+<path d="M250 62V144" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="260" y="92" text-anchor="start" fill="#a8a8a8" font-size="12">POST /insert</text>
+<path d="M650 62V144" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="660" y="92" text-anchor="start" fill="#a8a8a8" font-size="12">POST /analytics, /query</text>
+<rect x="150" y="244" width="200" height="62" rx="7" fill="#1b2f47" stroke="#338ced" stroke-width="1.3"/>
+<text x="250.0" y="263.0" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Committer</text>
+<text x="250.0" y="280.0" text-anchor="middle" fill="#a8a8a8" font-size="12">one task: joins waiting</text>
+<text x="250.0" y="297.0" text-anchor="middle" fill="#a8a8a8" font-size="12">requests into one flush</text>
+<rect x="400" y="244" width="150" height="62" rx="7" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.3"/>
+<text x="475.0" y="271.5" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">New rows</text>
+<text x="475.0" y="288.5" text-anchor="middle" fill="#a8a8a8" font-size="12">in memory</text>
+<rect x="600" y="244" width="240" height="62" rx="7" fill="#1b2f47" stroke="#338ced" stroke-width="1.3"/>
+<text x="720.0" y="263.0" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Query engine</text>
+<text x="720.0" y="280.0" text-anchor="middle" fill="#a8a8a8" font-size="12">analytics and SQL,</text>
+<text x="720.0" y="297.0" text-anchor="middle" fill="#a8a8a8" font-size="12">on all cores</text>
+<path d="M250 194V242" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="260" y="223" text-anchor="start" fill="#a8a8a8" font-size="12">rows</text>
+<path d="M700 194V242" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="710" y="223" text-anchor="start" fill="#a8a8a8" font-size="12">questions</text>
+<path d="M350 275H398" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M550 275H598" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="374" y="234" text-anchor="middle" fill="#a8a8a8" font-size="12">after the flush</text>
+<rect x="330" y="328" width="200" height="38" rx="7" fill="#1b2f47" stroke="#338ced" stroke-width="1.3"/>
+<text x="430.0" y="352.0" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Sealer: packs into blocks</text>
+<path d="M300 306V347H328" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="292" y="351" text-anchor="end" fill="#a8a8a8" font-size="12">1M rows logged</text>
+<rect x="20" y="428" width="860" height="112" rx="10" fill="#222222" stroke="#4a4a4a"/>
+<text x="34" y="450" text-anchor="start" fill="#a8a8a8" font-size="12.5" font-weight="600">Database directory</text>
+<rect x="150" y="460" width="150" height="62" rx="7" fill="#42281b" stroke="#e76624" stroke-width="1.3"/>
+<text x="225.0" y="487.5" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">wal.N</text>
+<text x="225.0" y="504.5" text-anchor="middle" fill="#a8a8a8" font-size="12">the log</text>
+<rect x="340" y="460" width="150" height="62" rx="7" fill="#42281b" stroke="#e76624" stroke-width="1.3"/>
+<text x="415.0" y="487.5" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">MANIFEST</text>
+<text x="415.0" y="504.5" text-anchor="middle" fill="#a8a8a8" font-size="12">what counts</text>
+<rect x="510" y="460" width="190" height="62" rx="7" fill="#42281b" stroke="#e76624" stroke-width="1.3"/>
+<text x="605.0" y="487.5" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">index, ids, dict .pak</text>
+<text x="605.0" y="504.5" text-anchor="middle" fill="#a8a8a8" font-size="12">index, key hashes, texts</text>
+<rect x="715" y="460" width="145" height="62" rx="7" fill="#42281b" stroke="#e76624" stroke-width="1.3"/>
+<text x="787.5" y="487.5" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">data.pak</text>
+<text x="787.5" y="504.5" text-anchor="middle" fill="#a8a8a8" font-size="12">compressed blocks</text>
+<path d="M180 306V458" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="170" y="412" text-anchor="end" fill="#a8a8a8" font-size="12">append, flush</text>
+<path d="M415 366V458" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="405" y="412" text-anchor="end" fill="#a8a8a8" font-size="12">replace in one step</text>
+<path d="M490 366V392H740V458" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<path d="M605 392V458" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="615" y="412" text-anchor="start" fill="#a8a8a8" font-size="12">append, flush</text>
+<path d="M800 460V308" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<text x="808" y="412" text-anchor="start" fill="#a8a8a8" font-size="12">memory map</text>
+</svg>

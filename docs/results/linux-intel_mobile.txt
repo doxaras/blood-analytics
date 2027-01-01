@@ -1,0 +1,14 @@
+25381748 events from 2000000 users over 90 days
+ClickHouse 26.12.13.5 (25381748 rows)
+
+answers: 76/76 match
+
+median ms of 7 runs, ClickHouse's fastest formulation on each table
+                        Blood   by time   by user  by part.   by kind     lead  ClickHouse's best
+by platform              31.6     136.0      54.3      71.9      55.0    1.72x  events_by_user, groupBitmap
+by app version           46.6     150.6      64.0      75.3      63.1    1.35x  events_by_kind, groupBitmap
+iOS report by month      21.0     102.9      64.2      49.5      55.8    2.36x  events_partitioned, groupBitmap
+iOS funnel               25.4      94.8      66.5      59.1      70.7    2.32x  events_partitioned, three kinds
+funnel for a campaign    22.8      78.5      59.1      37.5      39.8    1.65x  events_partitioned, semi-join
+retention by platform    41.7     178.1      96.0      75.4     151.0    1.81x  events_partitioned, bit masks, in order
+sessions on Android      34.1     144.0     121.5     120.0     127.9    3.52x  events_partitioned, arrays

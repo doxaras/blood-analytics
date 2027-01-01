@@ -1,0 +1,21 @@
+# Blood friction log (0.0.28)
+
+- The cache can't live inside the checkout, so the workspace is `db/` and the tools sit beside it.
+- A function can't return a struct of views borrowed through another struct (`view_escapes`, even with
+  `from { c }`). Passing each slice works.
+- `std.os.Libc` (raw file writes) needs `ffi: Ffi {}` in `package.blood`.
+- **Compiler bug:** calling `.len()` on a slice field as a function's result passes the type and ownership checks, then
+  fails with `[lower] unsupported construct: invalid_bir (rule 33)`. Copying the field to a local first avoids it.
+  Not reported upstream. Minimal case:
+  ```
+  pub struct T { index: view [u8] }
+  pub fn n(t: T) -> u64 { t.index.len() }
+  ```
+- `std.sim.SimFs` lands all of a directory's name changes together, so it can't expose a missing directory sync between
+  them. The `StrictNames` layer in `db_tests.blood` covers that.
+- Good surprises: the disk simulator and crash sweep ship in the standard library, and the compiler caught a leaked lock
+  on a test's error path.
+- A package that others depend on can't also be a program, hence the separate `cli` package.
+- A file mapping (`std.ReadMap`) can't be shared between threads without a mutex, so queries take turns.
+- The `http` library worked first time, including draining on SIGTERM and handing requests to worker threads.
+- No wrong answers or memory errors so far.

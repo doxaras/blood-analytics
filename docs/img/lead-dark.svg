@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 576" width="900" height="576" role="img" aria-label="How many times faster Blood is than ClickHouse on three machines" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+<rect width="900" height="576" rx="8" fill="#191919"/>
+<text x="20.0" y="30.0" fill="#efefef" text-anchor="start" font-size="17" font-weight="600">How many times faster Blood is than the best ClickHouse</text>
+<text x="20.0" y="50.0" fill="#9c9c9c" text-anchor="start">Same events and questions on three machines. Left of the dashed line, ClickHouse would be faster.</text>
+<circle cx="26" cy="68" r="5" fill="#338ced"/>
+<text x="38.0" y="72.5" fill="#efefef" text-anchor="start">Linux, Intel Xeon (c7i.4xlarge)</text>
+<circle cx="273.0" cy="68" r="5" fill="#e76624"/>
+<text x="285.0" y="72.5" fill="#efefef" text-anchor="start">Linux, Graviton4 (c8g.4xlarge)</text>
+<circle cx="513.0" cy="68" r="5" fill="#00a888"/>
+<text x="525.0" y="72.5" fill="#efefef" text-anchor="start">macOS, Apple M4 Pro</text>
+<path d="M190.0 88V546" stroke="#333333"/>
+<text x="190.0" y="563.0" fill="#9c9c9c" text-anchor="middle" font-size="12">0x</text>
+<path d="M300.0 88V546" stroke="#333333"/>
+<text x="300.0" y="563.0" fill="#9c9c9c" text-anchor="middle" font-size="12">1x</text>
+<path d="M410.0 88V546" stroke="#333333"/>
+<text x="410.0" y="563.0" fill="#9c9c9c" text-anchor="middle" font-size="12">2x</text>
+<path d="M520.0 88V546" stroke="#333333"/>
+<text x="520.0" y="563.0" fill="#9c9c9c" text-anchor="middle" font-size="12">3x</text>
+<path d="M630.0 88V546" stroke="#333333"/>
+<text x="630.0" y="563.0" fill="#9c9c9c" text-anchor="middle" font-size="12">4x</text>
+<path d="M740.0 88V546" stroke="#333333"/>
+<text x="740.0" y="563.0" fill="#9c9c9c" text-anchor="middle" font-size="12">5x</text>
+<path d="M850.0 88V546" stroke="#333333"/>
+<text x="850.0" y="563.0" fill="#9c9c9c" text-anchor="middle" font-size="12">6x</text>
+<path d="M300.0 88V546" stroke="#9c9c9c" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="178.0" y="108.5" fill="#efefef" text-anchor="end">Report by month</text>
+<path d="M741.1 104H844.5" stroke="#333333" stroke-width="3"/>
+<circle cx="823.4" cy="104" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="741.1" cy="104" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="844.5" cy="104" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="138.5" fill="#efefef" text-anchor="end">Funnel, 3 steps</text>
+<path d="M383.7 134H417.0" stroke="#333333" stroke-width="3"/>
+<circle cx="383.7" cy="134" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="417.0" cy="134" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="389.5" cy="134" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="168.5" fill="#efefef" text-anchor="end">Funnel on a segment</text>
+<path d="M385.1 164H435.7" stroke="#333333" stroke-width="3"/>
+<circle cx="413.4" cy="164" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="435.7" cy="164" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="385.1" cy="164" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="198.5" fill="#efefef" text-anchor="end">Retention</text>
+<path d="M329.0 194H349.2" stroke="#333333" stroke-width="3"/>
+<circle cx="330.2" cy="194" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="349.2" cy="194" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="329.0" cy="194" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="228.5" fill="#efefef" text-anchor="end">Sessions</text>
+<path d="M392.0 224H586.3" stroke="#333333" stroke-width="3"/>
+<circle cx="569.1" cy="224" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="586.3" cy="224" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="392.0" cy="224" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="258.5" fill="#efefef" text-anchor="end">Paths</text>
+<path d="M311.3 254H407.3" stroke="#333333" stroke-width="3"/>
+<circle cx="386.7" cy="254" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="407.3" cy="254" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="311.3" cy="254" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="288.5" fill="#efefef" text-anchor="end">RFM</text>
+<path d="M480.9 284H673.2" stroke="#333333" stroke-width="3"/>
+<circle cx="543.5" cy="284" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="673.2" cy="284" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="480.9" cy="284" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="318.5" fill="#efefef" text-anchor="end">Segment</text>
+<path d="M345.1 314H438.5" stroke="#333333" stroke-width="3"/>
+<circle cx="405.1" cy="314" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="438.5" cy="314" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="345.1" cy="314" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="348.5" fill="#efefef" text-anchor="end">By platform</text>
+<path d="M379.0 344H481.7" stroke="#333333" stroke-width="3"/>
+<circle cx="379.0" cy="344" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="392.1" cy="344" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="481.7" cy="344" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="378.5" fill="#efefef" text-anchor="end">By app version</text>
+<path d="M338.9 374H372.2" stroke="#333333" stroke-width="3"/>
+<circle cx="338.9" cy="374" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="372.2" cy="374" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="353.2" cy="374" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="408.5" fill="#efefef" text-anchor="end">iOS report by month</text>
+<path d="M449.3 404H559.3" stroke="#333333" stroke-width="3"/>
+<circle cx="449.3" cy="404" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="515.7" cy="404" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="559.3" cy="404" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="438.5" fill="#efefef" text-anchor="end">iOS funnel</text>
+<path d="M445.9 434H510.6" stroke="#333333" stroke-width="3"/>
+<circle cx="445.9" cy="434" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="510.6" cy="434" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="447.1" cy="434" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="468.5" fill="#efefef" text-anchor="end">Funnel for a campaign</text>
+<path d="M370.9 464H393.6" stroke="#333333" stroke-width="3"/>
+<circle cx="370.9" cy="464" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="393.6" cy="464" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="384.1" cy="464" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="498.5" fill="#efefef" text-anchor="end">Retention by platform</text>
+<path d="M375.8 494H421.7" stroke="#333333" stroke-width="3"/>
+<circle cx="388.9" cy="494" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="421.7" cy="494" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="375.8" cy="494" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+<text x="178.0" y="528.5" fill="#efefef" text-anchor="end">Sessions on Android</text>
+<path d="M490.0 524H587.9" stroke="#333333" stroke-width="3"/>
+<circle cx="577.1" cy="524" r="5.5" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="587.9" cy="524" r="5.5" fill="#e76624" stroke="#191919" stroke-width="2"/>
+<circle cx="490.0" cy="524" r="5.5" fill="#00a888" stroke="#191919" stroke-width="2"/>
+</svg>

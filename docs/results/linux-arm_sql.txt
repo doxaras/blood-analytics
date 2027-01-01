@@ -1,0 +1,31 @@
+answers: 28/28 match
+median ms over 6 runs
+        hand     SQL   CH LZ4   tuned     raw  best CH/SQL
+Q1       2.1     3.7     22.0    13.0    11.0    3.0x  SELECT count() FROM events WHERE dur > 30000
+Q2       5.8     7.2     16.5    16.5    13.5    1.9x  SELECT sum(price) FROM events WHERE kind = 3
+Q3      12.1    26.5     48.0    36.0    30.0    1.1x  SELECT country, count(), sum(price), max(dur) FROM events GROUP BY cou
+Q4       0.4     0.7      4.0     6.0     4.0    5.3x  SELECT count(), sum(price) FROM events WHERE ts >= 1765411200000 AND t
+Q5      78.3    64.4    138.5   130.0   122.5    1.9x  SELECT user, count() AS c, sum(price) FROM events GROUP BY user ORDER 
+Q6      18.3     9.7     35.0    20.0    16.0    1.7x  SELECT uniqExact(user) FROM events WHERE kind = 3
+Q7      18.7    53.0    132.0   117.0   116.0    2.2x  SELECT kind, quantileExact(0.99)(dur) FROM events GROUP BY kind ORDER 
+Q8       6.3     9.8     38.5    66.5    32.0    3.3x  SELECT intDiv(ts, 3600000) AS h, count(), sum(price) FROM events GROUP
+N1       nan     9.9      1.0     1.0     1.0    0.1x  SELECT count(), sum(dur), min(price), max(price), avg(dur) FROM events
+N2       nan    21.5     39.0    36.5    30.0    1.4x  SELECT country, kind, count(), avg(price) FROM events GROUP BY country
+N3       nan    34.3     76.0    51.0    43.0    1.3x  SELECT user, uniqExact(country) AS c FROM events WHERE dur > 50000 GRO
+N4       nan    32.8    163.0   173.5   148.0    4.5x  SELECT intDiv(ts, 86400000) AS d, uniqExact(user) FROM events GROUP BY
+N5       nan    17.0     19.5    19.5    14.5    0.9x  SELECT ts, user, price FROM events WHERE country = 7 AND price > 90000
+N6       nan    35.2     53.0    40.0    32.0    0.9x  SELECT count() FROM events WHERE price * 2 > dur + 50000 AND (kind = 1
+N7       nan    23.9     35.0    25.5    22.5    0.9x  SELECT intDiv(dur, 1000) AS b, count() FROM events GROUP BY b ORDER BY
+N8       nan     4.9     14.5    16.5    14.0    2.8x  SELECT user, sum(price) AS s FROM events WHERE ts >= 1765411200000 AND
+N9       nan   134.7    411.0   406.5   401.5    3.0x  SELECT country, sumIf(price, kind = 3) / count() AS r, quantileExact(0
+N10      nan   108.9    133.0   119.5   114.0    1.0x  SELECT user, kind, count() AS c FROM events GROUP BY user, kind ORDER 
+N11      nan    16.4    107.0   108.5   107.0    6.5x  SELECT price, count() AS c FROM events GROUP BY price ORDER BY c DESC,
+N12      nan    12.1     25.5    13.0     9.0    0.7x  SELECT max(ts), min(ts), count() FROM events WHERE user = 123456
+H1       nan    24.1     48.0    35.0    27.5    1.1x  SELECT kind, sum(dur) AS s, max(price) FROM events WHERE country < 10 
+H2       nan    21.5     28.0    54.0    20.0    0.9x  SELECT intDiv(ts, 60000) AS m, count() AS c FROM events WHERE kind = 2
+H3       nan    16.3     82.5    57.5    46.0    2.8x  SELECT country, uniqExact(user) AS u, avg(dur) FROM events WHERE price
+H4       nan    42.5     64.5    43.0    34.5    0.8x  SELECT user % 1000 AS g, sum(price * dur) AS s FROM events GROUP BY g 
+H5       nan    53.9     86.0    99.0    62.5    1.2x  SELECT user, max(ts) - min(ts) AS span FROM events WHERE kind = 1 GROU
+H6       nan    22.7     34.0    22.5    16.0    0.7x  SELECT ts, user, dur FROM events WHERE kind != 0 ORDER BY dur DESC, ts
+H7       nan    15.9     52.0    47.5    40.0    2.5x  SELECT quantileExact(0.9)(price - dur) FROM events WHERE country = 1
+H8       nan    52.4     32.0    22.5    17.5    0.3x  SELECT countIf(price > dur), sumIf(dur, price > dur), avg(price % 100)

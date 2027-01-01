@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 140" width="900" height="140" role="img" aria-label="An analysis: skip blocks, unpack columns, scatter by user, walk each user&#x27;s events, add up" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8a8a8a"/></marker></defs>
+<rect width="900" height="140" rx="8" fill="#191919"/>
+<text x="20" y="28" text-anchor="start" fill="#efefef" font-size="14" font-weight="600">funnel view&gt;cart&gt;purchase platform=ios last=30d</text>
+<text x="880" y="28" text-anchor="end" fill="#a8a8a8" font-size="12.5">blue steps run on all cores</text>
+<rect x="20" y="48" width="148" height="76" rx="7" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.3"/>
+<text x="94.0" y="74.0" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Skip</text>
+<text x="94.0" y="91.0" text-anchor="middle" fill="#a8a8a8" font-size="12">blocks outside the</text>
+<text x="94.0" y="108.0" text-anchor="middle" fill="#a8a8a8" font-size="12">time range</text>
+<rect x="198" y="48" width="148" height="76" rx="7" fill="#1b2f47" stroke="#338ced" stroke-width="1.3"/>
+<text x="272.0" y="74.0" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Unpack</text>
+<text x="272.0" y="91.0" text-anchor="middle" fill="#a8a8a8" font-size="12">only the columns</text>
+<text x="272.0" y="108.0" text-anchor="middle" fill="#a8a8a8" font-size="12">needed, with SIMD</text>
+<path d="M168 86H196" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="376" y="48" width="148" height="76" rx="7" fill="#1b2f47" stroke="#338ced" stroke-width="1.3"/>
+<text x="450.0" y="74.0" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Scatter</text>
+<text x="450.0" y="91.0" text-anchor="middle" fill="#a8a8a8" font-size="12">matching rows into</text>
+<text x="450.0" y="108.0" text-anchor="middle" fill="#a8a8a8" font-size="12">512 parts by user</text>
+<path d="M346 86H374" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="554" y="48" width="148" height="76" rx="7" fill="#1b2f47" stroke="#338ced" stroke-width="1.3"/>
+<text x="628.0" y="74.0" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Walk</text>
+<text x="628.0" y="91.0" text-anchor="middle" fill="#a8a8a8" font-size="12">each user&#x27;s events</text>
+<text x="628.0" y="108.0" text-anchor="middle" fill="#a8a8a8" font-size="12">once, in order</text>
+<path d="M524 86H552" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="732" y="48" width="148" height="76" rx="7" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.3"/>
+<text x="806.0" y="74.0" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Add up</text>
+<text x="806.0" y="91.0" text-anchor="middle" fill="#a8a8a8" font-size="12">the parts&#x27;</text>
+<text x="806.0" y="108.0" text-anchor="middle" fill="#a8a8a8" font-size="12">counts</text>
+<path d="M702 86H730" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
+</svg>
