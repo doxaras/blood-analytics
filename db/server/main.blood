@@ -149,6 +149,9 @@ priv fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Hash tables keyed by user numbers get a seed that clients can't know.
+        let seed = try { std.sys.Random.bytes(8)? } catch { _ => { std.sys.Stdio.eprintln("server: no random numbers"); return 1u8 } }
+        let _ = std.sync.latch_process_seed(std.bytes.load_u64_le(seed, 0))
         try { run(std.os.args())?; 0u8 } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("server: ${kind} on ${path}"); 1u8 },
             engine.DbError { what } => { std.sys.Stdio.eprintln("server: ${what}"); 3u8 },

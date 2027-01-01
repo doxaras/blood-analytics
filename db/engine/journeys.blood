@@ -65,3 +65,11 @@ pub fn gen_journeys(users: u64, days: u64, seed: u64) -> Chunk {
     }
     sort_rows(c)
 }
+
+/// The same rows with the user numbers spread over the whole u32 range. Each stays distinct.
+pub fn spread_users(c: Chunk) -> Chunk {
+    let out = c.clone()
+    out.user.clear()
+    for i in 0..c.kind.len() { out.user.push_u32_le(hash32(u32_at(c.user, i), SCAN_MUL)) }
+    out
+}

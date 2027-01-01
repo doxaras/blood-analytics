@@ -321,7 +321,7 @@ pub fn run_analytics(t: Table, line: str) -> str needs { std.tasks.Tasks } fails
         }
         "rfm" => {
             let o = "group\tusers\torders\trevenue\tavg_days_since_purchase\n"
-            for g in rfm(t, s) { o.push("${g.name}\t${g.users}\t${g.orders}\t${g.revenue}\t${ratio_text(g.recency_days, g.users)}\n") }
+            for (name, g) in rfm(t, s) { o.push("${name}\t${g.users}\t${g.orders}\t${g.revenue}\t${ratio_text(g.recency_days, g.users)}\n") }
             o
         }
         _ => {
@@ -363,7 +363,12 @@ priv fn run_report(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Task
         } }
         for k in 0..256u64 { kinds[k] = k == want }
     }
-    let (rows, total) = report(t, s, by, kinds.clone())
+    // Read money and durations only if a metric is made of them.
+    let price = false
+    let dur = false
+    let visits = metrics.contains(2)
+    for m in metrics { if m >= 5 && m <= 9 { price = true }; if m == 11 { dur = true } }
+    let (rows, total) = report(t, s, by, kinds, price, dur, visits)
     if by != Dimension.Total {
         if rows.len() > MAX_LINES { fail AnalyticsError { what: "more than ${MAX_LINES} rows; narrow the range or group by something coarser" } }
         for (key, c) in rows { o.push(row(label(key, by), metrics, c)) }
@@ -374,7 +379,7 @@ priv fn run_report(t: Table, r: Request, s: Scope) -> str needs { std.tasks.Task
         let len = s.to - s.from
         if len > s.from { fail AnalyticsError { what: "the previous period would start before 1970" } }
         let before = Scope { from: s.from - len, to: s.from, country: s.country, within: s.within.clone(), now: s.now }
-        let (_, was) = report(t, before, Dimension.Total, kinds)
+        let (_, was) = report(t, before, Dimension.Total, kinds, price, dur, visits)
         o.push(row("previous", metrics, was))
         o.push("change")
         for m in metrics { o.push("\t${change_text(m, total, was)}") }
@@ -427,13 +432,12 @@ priv fn event_or_any(s: str) -> u64 fails { AnalyticsError } { if s == "any" { 2
 
 priv fn run_sessions(t: Table, s: Scope, gap: u64) -> str needs { std.tasks.Tasks } {
     let x = sessions(t, s, gap)
-    let median = if x.lengths.len() == 0 { 0u64 } else { x.lengths[x.lengths.len() / 2] }
     let o = "measure\tvalue\n"
     o.push("sessions\t${x.sessions}\nusers\t${x.users}\n")
     o.push("sessions_per_user\t${ratio_text(x.sessions, x.users)}\n")
     o.push("events_per_session\t${ratio_text(x.events, x.sessions)}\n")
     o.push("avg_seconds\t${ratio_text(x.length, x.sessions * SECOND_MS)}\n")
-    o.push("median_seconds\t${ratio_text(median, SECOND_MS)}\n")
+    o.push("median_seconds\t${ratio_text(x.median, SECOND_MS)}\n")
     o.push("bounce_percent\t${percent_text(x.bounces, x.sessions)}\n")
     o.push("purchase_percent\t${percent_text(x.converted, x.sessions)}\n")
     for k in 0..256u64 { if x.entries[k] > 0 { o.push("entry_${kind_name(k)}\t${x.entries[k]}\n") } }
@@ -441,19 +445,19 @@ priv fn run_sessions(t: Table, s: Scope, gap: u64) -> str needs { std.tasks.Task
 }
 
 priv fn run_paths(t: Table, s: Scope, gap: u64, top: u64) -> str needs { std.tasks.Tasks } {
-    let x = sessions(t, s, gap)
+    let steps = transitions(t, s, gap)
     let out_of = Vec.filled<u64>(256, 0)
     let found = Vec.new<(u64, u64)>()
-    for i in 0..x.steps.len() { if x.steps[i] > 0 {
-        out_of[i / 257] = out_of[i / 257] + x.steps[i]
+    for i in 0..steps.len() { if steps[i] > 0 {
+        out_of[i / 257] = out_of[i / 257] + steps[i]
         // Sorting by (how far below the maximum, index) puts the most common first.
-        found.push((std.u64.MAX - x.steps[i], i))
+        found.push((std.u64.MAX - steps[i], i))
     } }
     found.sort()
     let o = "from\tto\ttimes\tpercent_of_from\n"
     for i in 0..std.num.min(top, found.len()) {
         let at = found[i].1
-        let n = x.steps[at]
+        let n = steps[at]
         let to = if at % 257 == EXIT { "(end)" } else { kind_name(at % 257) }
         o.push("${kind_name(at / 257)}\t${to}\t${n}\t${percent_text(n, out_of[at / 257])}\n")
     }

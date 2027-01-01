@@ -271,3 +271,29 @@ pub fn block_ts(t: Table, b: u64) -> Vec<u64> {
     }
     out
 }
+
+/// Decodes every timestamp of block `b` to the front of `out`. `buf` is one chunk of scratch space.
+@overflow(wrap) pub fn block_ts_into(t: Table, b: u64, mut out: [u64], mut buf: [u32]) {
+    let n = block_rows(t, b)
+    if meta(t, b, TS, 3) == RAW {
+        let at = meta(t, b, TS, 0)
+        let data: [u8] = if b < t.split { t.data } else { t.tail }
+        for i in 0..n { out[i] = std.bytes.load_u64_le(data, at + i * 8) }
+        return
+    }
+    let step = meta(t, b, TS, 2)
+    let base = meta(t, b, TS, 1)
+    let low = base.to_u32()
+    // The first value has no step before it.
+    let v = base - step
+    let k: u64 = 0
+    while k * CHUNK < n {
+        chunk32(t, b, TS, k, mut buf)
+        let at = k * CHUNK
+        for i in 0..std.num.min(CHUNK, n - at) {
+            v = v + step + (buf[i] - low).to_u64()
+            out[at + i] = v
+        }
+        k = k + 1
+    }
+}

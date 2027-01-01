@@ -1,9 +1,11 @@
-"""python3 -I bench/analytics.py [USERS] [DAYS] [RUNS]: the product analytics against the same questions
-written as ClickHouse SQL, on the same made-up journeys. Both are asked over HTTP. Every number must match
-before the times mean anything. Needs `sh setup.sh --with-clickhouse`."""
+"""python3 -I bench/analytics.py [USERS] [DAYS] [RUNS] [spread]: the product analytics against ClickHouse, on the
+same made-up journeys, both asked over HTTP. ClickHouse gets every question in several formulations on four table
+layouts, and its fastest one counts. Every number must match before the times mean anything. With `spread`, user
+numbers are all over the u32 range instead of 0, 1, 2, ... Needs `sh setup.sh --with-clickhouse`."""
 import datetime, os, shutil, statistics as st, subprocess, sys, time, urllib.parse, urllib.request
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 R = os.getcwd(); D = f"{R}/.data/analytics"; BP, CP = 18125, 18126
+SPREAD = ["spread"] if "spread" in sys.argv else []; sys.argv = [x for x in sys.argv if x != "spread"]
 users, days, runs = (int(x) for x in (sys.argv[1:] + ["2000000", "90", "5"][len(sys.argv) - 1:]))
 DAY = 86400000; NAMES = ["view", "search", "click", "cart", "signup", "checkout", "purchase", "refund"]
 
@@ -23,59 +25,84 @@ def ratio(a, b):
 def pct(a, b): return ratio(a * 100, b)
 def date(d): return str(datetime.date(1970, 1, 1) + datetime.timedelta(days=d))
 
-# ---- The questions, each as (command, SQL, SQL's rows -> the rows Blood prints, Blood's rows to compare) ----
+# ---- The questions: (command, {formulation: SQL}, SQL's rows -> the rows Blood prints, Blood's rows to compare) ----
+
+WEEK = f"intDiv(intDiv(ts, {DAY}) + 3, 7)"
+IN_ORDER = " SETTINGS optimize_aggregation_in_order = 1"
+def both(qs): return {**qs, **{k + ", in order": q + IN_ORDER for k, q in qs.items()}}
 
 def report(t, now):
-    sql = f"""SELECT formatDateTime(toDateTime(intDiv(ts, 1000), 'UTC'), '%Y-%m') AS m, count(), uniqExact(user),
-        countIf(kind = 6), uniqExactIf(user, kind = 6), sumIf(price, kind = 6) FROM {t} GROUP BY m WITH TOTALS ORDER BY m"""
-    return ("report events,users,orders,buyers,revenue by month", sql,
-            lambda r: r[:-1] + [["total"] + r[-1][-5:]], lambda b: b[1:])
+    def sql(month, distinct, distinct_if):
+        return f"""SELECT {month} AS m, count(), {distinct}(user), countIf(kind = 6), {distinct_if}(user, kind = 6),
+            sumIf(price, kind = 6) FROM {t} GROUP BY m WITH TOTALS ORDER BY m"""
+    month = "toYYYYMM(toDateTime(intDiv(ts, 1000), 'UTC'))"
+    return ("report events,users,orders,buyers,revenue by month",
+            {"uniqExact": sql(month, "uniqExact", "uniqExactIf"), "groupBitmap": sql(month, "groupBitmap", "groupBitmapIf")},
+            lambda r: [[f"{x[0][:4]}-{x[0][4:]}"] + x[1:] for x in r[:-1]] + [["total"] + r[-1][-5:]], lambda b: b[1:])
 
-def funnel(t, now, where=""):
-    sql = f"""SELECT countIf(l >= 1), countIf(l >= 2), countIf(l >= 3) FROM
-        (SELECT windowFunnel({DAY})(ts, kind = 0, kind = 3, kind = 6) AS l FROM {t} GROUP BY user {where})"""
-    cmd = "funnel view>cart>purchase within=1d" + (" where spent >= 20000" if where else "")
-    return (cmd, sql, lambda r: [[x] for x in r[0]], lambda b: [[x[2]] for x in b[1:4]])
-
-def funnel_segment(t, now): return funnel(t, now, "HAVING sumIf(price, kind = 6) >= 20000")
+def funnel_sql(source, having=""):
+    return f"""SELECT countIf(l >= 1), countIf(l >= 2), countIf(l >= 3) FROM
+        (SELECT windowFunnel({DAY})(ts, kind = 0, kind = 3, kind = 6) AS l FROM {source} GROUP BY user {having})"""
+def funnel_out(r): return [[x] for x in r[0]]
+def funnel_in(b): return [[x[2]] for x in b[1:4]]
+def funnel(t, now):
+    return ("funnel view>cart>purchase within=1d", both({"all kinds": funnel_sql(t), "three kinds": funnel_sql(f"{t} WHERE kind IN (0, 3, 6)")}), funnel_out, funnel_in)
+def funnel_segment(t, now):
+    rich = f"(SELECT user FROM {t} WHERE kind = 6 GROUP BY user HAVING sum(price) >= 20000)"
+    return ("funnel view>cart>purchase within=1d where spent >= 20000",
+            both({"having": funnel_sql(f"{t} WHERE kind IN (0, 3, 6)", "HAVING sumIf(price, kind = 6) >= 20000"),
+                  "semi-join": funnel_sql(f"{t} WHERE kind IN (0, 3, 6) AND user IN {rich}")}), funnel_out, funnel_in)
 
 def retention(t, now):
-    back = ", ".join(f"countIf(has(ws, c + {l}))" for l in range(1, 7))
-    sql = f"""SELECT c, count(), {back} FROM (SELECT intDiv(intDiv(minIf(ts, kind = 4), {DAY}) + 3, 7) AS c,
-        groupUniqArray(intDiv(intDiv(ts, {DAY}) + 3, 7)) AS ws FROM {t} GROUP BY user HAVING countIf(kind = 4) > 0)
-        GROUP BY c ORDER BY c"""
-    newest = ((now - 1) // DAY + 3) // 7
+    start = int(ch(f"SELECT min({WEEK}) FROM {t}")); newest = ((now - 1) // DAY + 3) // 7
+    has = ", ".join(f"countIf(has(ws, c + {l}))" for l in range(1, 7)); bit = ", ".join(f"countIf(bitTest(ws, c + {l}))" for l in range(1, 7))
+    first = f"intDiv(intDiv(minIf(ts, kind = 4), {DAY}) + 3, 7)"
+    def sql(back, c, ws): return f"SELECT c, count(), {back} FROM (SELECT {c} AS c, {ws} AS ws FROM {t} GROUP BY user HAVING countIf(kind = 4) > 0) GROUP BY c ORDER BY c"
     def shape(r):
-        return [[date(int(c) * 7 - 3), n] + ["-" if int(c) + l > newest else pct(int(x), int(n)) for l, x in enumerate(back, 1)]
-                for c, n, *back in r]
-    return ("retention period=week periods=6 first=signup", sql, shape, lambda b: b[1:])
+        out = []
+        for c, n, *back in r:
+            c = int(c) + (start if int(c) < start else 0)
+            out.append([date(c * 7 - 3), n] + ["-" if c + l > newest else pct(int(x), int(n)) for l, x in enumerate(back, 1)])
+        return out
+    return ("retention period=week periods=6 first=signup",
+            both({"arrays": sql(has, first, f"groupUniqArray({WEEK})"),
+                  "bit masks": sql(bit, f"{first} - {start}", f"groupBitOr(bitShiftLeft(toUInt64(1), {WEEK} - {start}))")}), shape, lambda b: b[1:])
 
-# Each event with the number of the session it is in, per user.
+# Each event with the number of the session it is in, by window functions.
 def numbered(t):
     return f"""(SELECT user, ts, kind, sum(n = 1 OR gap > 1800000) OVER (PARTITION BY user ORDER BY ts, kind ROWS UNBOUNDED PRECEDING) AS sid
         FROM (SELECT user, ts, kind, row_number() OVER w AS n, ts - lagInFrame(ts) OVER w AS gap FROM {t}
               WINDOW w AS (PARTITION BY user ORDER BY ts, kind ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)))"""
+# Each user's events in order, as one array of ts * 256 + kind.
+def packed(t): return f"(SELECT arraySort(groupArray(bitOr(bitShiftLeft(ts, 8), kind))) AS e FROM {t} GROUP BY user)"
 
 def sessions(t, now):
-    per = f"""SELECT user, count() AS c, max(ts) - min(ts) AS len, countIf(kind = 6) > 0 AS bought,
+    def total(source, users): return f"""SELECT entry, count(), {users}, sum(c), sum(len), quantileExact(0.5)(len), countIf(c = 1), countIf(bought)
+        FROM ({source}) GROUP BY entry WITH TOTALS ORDER BY entry"""
+    windows = f"""SELECT user, count() AS c, max(ts) - min(ts) AS len, countIf(kind = 6) > 0 AS bought,
         argMin(kind, (ts, kind)) AS entry FROM {numbered(t)} GROUP BY user, sid"""
-    sql = f"""SELECT entry, count(), uniqExact(user), sum(c), sum(len), quantileExact(0.5)(len), countIf(c = 1), countIf(bought)
-        FROM ({per}) GROUP BY entry WITH TOTALS ORDER BY entry"""
+    split = "arraySplit((x, d) -> d > 1800000, e, arrayDifference(arrayMap(x -> toInt64(bitShiftRight(x, 8)), e)))"
+    arrays = f"""SELECT x.1 AS s, x.2 = 1 AS first, length(s) AS c, bitShiftRight(s[-1], 8) - bitShiftRight(s[1], 8) AS len,
+        arrayExists(y -> bitAnd(y, 255) = 6, s) AS bought, bitAnd(s[1], 255) AS entry
+        FROM (SELECT arrayJoin(arrayZip({split} AS p, arrayEnumerate(p))) AS x FROM {packed(t)})"""
     def shape(r):
         n, u, e, length, median, bounced, bought = (int(x) for x in r[-1][1:])
         out = [["sessions", str(n)], ["users", str(u)], ["sessions_per_user", ratio(n, u)], ["events_per_session", ratio(e, n)],
                ["avg_seconds", ratio(length, n * 1000)], ["median_seconds", ratio(median, 1000)],
                ["bounce_percent", pct(bounced, n)], ["purchase_percent", pct(bought, n)]]
         return out + [[f"entry_{NAMES[int(x[0])]}", x[1]] for x in r[:-1]]
-    return ("sessions", sql, shape, lambda b: b[1:])
+    return ("sessions", {"windows": total(windows, "uniqExact(user)"), **both({"arrays": total(arrays, "countIf(first)")})}, shape, lambda b: b[1:])
 
 def paths(t, now):
-    sql = f"""SELECT p.1 AS a, p.2 AS b, count() AS n, sum(n) OVER (PARTITION BY a) FROM
+    windows = f"""SELECT p.1 AS a, p.2 AS b, count() AS n, sum(n) OVER (PARTITION BY a) FROM
         (SELECT arrayJoin(arrayZip(k, arrayPushBack(arrayPopFront(k), 256))) AS p FROM
             (SELECT CAST(arrayMap(x -> x.2, arraySort(groupArray((ts, kind)))), 'Array(UInt16)') AS k FROM {numbered(t)} GROUP BY user, sid))
         GROUP BY a, b ORDER BY n DESC, a, b LIMIT 8"""
+    arrays = f"""SELECT intDiv(p, 257) AS a, p % 257 AS b, count() AS n, sum(n) OVER (PARTITION BY a) FROM
+        (SELECT arrayJoin(arrayMap((x, y) -> bitAnd(x, 255) * 257 + if(y = 0 OR bitShiftRight(y, 8) - bitShiftRight(x, 8) > 1800000, 256, bitAnd(y, 255)),
+            e, arrayPushBack(arrayPopFront(e), 0))) AS p FROM {packed(t)}) GROUP BY p ORDER BY n DESC, a, b LIMIT 8"""
     def shape(r): return [[NAMES[int(a)], "(end)" if b == "256" else NAMES[int(b)], n, pct(int(n), int(of))] for a, b, n, of in r]
-    return ("paths top=8", sql, shape, lambda b: b[1:])
+    return ("paths top=8", {"windows": windows, **both({"arrays": arrays})}, shape, lambda b: b[1:])
 
 def rfm(t, now):
     sql = f"""SELECT multiIf(r >= 4 AND f >= 4 AND m >= 4, 'champions', r >= 3 AND f >= 4, 'loyal', r >= 4 AND f <= 2, 'new',
@@ -94,18 +121,22 @@ def rfm(t, now):
             n, orders, money, away = (int(x) for x in got.get(g, [0, 0, 0, 0]))
             out.append([g, str(n), str(orders), str(money), ratio(away, n)])
         return out
-    return ("rfm", sql, shape, lambda b: b[1:])
+    return ("rfm", both({"windows": sql}), shape, lambda b: b[1:])
 
 def segment(t, now):
     since = now - 30 * DAY
-    sql = f"""SELECT countIf(hit), count(), sumIf(revenue, hit) FROM (SELECT countIf(kind = 3 AND ts >= {since}) >= 2
-        AND countIf(kind = 6 AND ts >= {since}) = 0 AS hit, sumIf(price, kind = 6) AS revenue FROM {t} GROUP BY user)"""
-    return ("segment did cart >= 2 in 30d and not did purchase in 30d", sql,
+    hit = f"countIf(kind = 3 AND ts >= {since}) >= 2 AND countIf(kind = 6 AND ts >= {since}) = 0 AS hit, sumIf(price, kind = 6) AS revenue"
+    return ("segment did cart >= 2 in 30d and not did purchase in 30d",
+            both({"all kinds": f"SELECT countIf(hit), count(), sumIf(revenue, hit) FROM (SELECT {hit} FROM {t} GROUP BY user)",
+                  "two kinds": f"SELECT countIf(hit), (SELECT groupBitmap(user) FROM {t}), sumIf(revenue, hit) FROM (SELECT {hit} FROM {t} WHERE kind IN (3, 6) GROUP BY user)"}),
             lambda r: [[r[0][0], r[0][1], pct(int(r[0][0]), int(r[0][1])), r[0][2]]], lambda b: b[1:])
 
 QUESTIONS = [("report by month", report), ("funnel, 3 steps", funnel), ("funnel on a segment", funnel_segment), ("retention", retention),
              ("sessions", sessions), ("paths", paths), ("rfm", rfm), ("segment", segment)]
-TABLES = [("events", "ts"), ("events_by_user", "(user, ts)")]
+TABLES = [("events", "ORDER BY ts"), ("events_by_user", "ORDER BY (user, ts)"),
+          # ClickHouse aggregates such partitions independently, as Blood does its own.
+          ("events_partitioned", "PARTITION BY intHash32(user) % 16 ORDER BY (user, ts)"),
+          ("events_by_kind", "ORDER BY (kind, user, ts)")]
 
 def wait(port, path, server):
     for _ in range(600):
@@ -115,7 +146,7 @@ def wait(port, path, server):
     sys.exit(f"nothing on port {port}")
 
 shutil.rmtree(D, ignore_errors=True); os.makedirs(D + "/ch")
-print(subprocess.run(["out/engine", "story", D + "/blood", str(users), str(days)], capture_output=True, text=True, check=True).stdout.strip())
+print(subprocess.run(["out/engine", "story", D + "/blood", str(users), str(days), *SPREAD], capture_output=True, text=True, check=True).stdout.strip())
 open(D + "/ch.xml", "w").write(f"""<clickhouse><logger><level>warning</level><console>1</console></logger><listen_host>127.0.0.1</listen_host><http_port>{CP}</http_port>
 <path>{D}/ch/</path><mark_cache_size>536870912</mark_cache_size><profiles><default/></profiles><quotas><default/></quotas>
 <users><default><password></password><networks><ip>127.0.0.1</ip></networks><profile>default</profile><quota>default</quota></default></users></clickhouse>""")
@@ -126,31 +157,44 @@ try:
     servers.append(subprocess.Popen(["out/server", "serve", D + "/blood", str(BP)], stderr=open(D + "/blood.log", "w")))
     wait(BP, "/stats", servers[1])
     for table, order in TABLES:
-        ch(f"CREATE TABLE {table} (ts UInt64, user UInt32, kind UInt8, country UInt8, dur UInt32, price UInt32) ENGINE = MergeTree ORDER BY {order}")
+        ch(f"CREATE TABLE {table} (ts UInt64, user UInt32, kind UInt8, country UInt8, dur UInt32, price UInt32) ENGINE = MergeTree {order}")
     # The rows come from the generator, not from Blood's files, so a storage bug would show as a wrong answer.
-    gen = subprocess.Popen(["out/engine", "story-rows", str(users), str(days)], stdout=subprocess.PIPE)
+    gen = subprocess.Popen(["out/engine", "story-rows", str(users), str(days), *SPREAD], stdout=subprocess.PIPE)
     data = gen.stdout.read(); assert gen.wait() == 0
     post(CP, "/", data, query="INSERT INTO events FORMAT RowBinary"); del data
-    ch("INSERT INTO events_by_user SELECT * FROM events")
+    for table, _ in TABLES[1:]: ch(f"INSERT INTO {table} SELECT * FROM events")
     for table, _ in TABLES: ch(f"OPTIMIZE TABLE {table} FINAL")
     now = int(ch("SELECT max(ts) + 1 FROM events"))
     print("ClickHouse", ch("SELECT version()").strip(), f"({ch('SELECT count() FROM events').strip()} rows)\n")
-    times, wrong = {}, 0
+    def timed(ask):
+        start = time.perf_counter(); ask(); return (time.perf_counter() - start) * 1000
+    checks = wrong = 0; lines = []
     for name, q in QUESTIONS:
+        T, kept = {"Blood": []}, {}
         for table, _ in TABLES:
-            cmd, sql, shape, part = q(table, now)
-            mine, theirs = part(rows(blood(cmd))), shape(rows(ch(sql)))
-            if mine != theirs:
-                wrong += 1
-                print(f"MISMATCH {name} on {table}\n  blood {mine[:6]}\n  ch    {theirs[:6]}")
-        T = [[], [], []]
+            cmd, sqls, shape, part = q(table, now); mine = part(rows(blood(cmd)))
+            for how, sql in sqls.items():
+                theirs = shape(rows(ch(sql))); checks += 1
+                if mine != theirs: wrong += 1; print(f"MISMATCH {name} on {table}, {how}\n  blood {mine[:6]}\n  ch    {theirs[:6]}")
+                kept[table, how] = sql; T[table, how] = []
+        # ClickHouse compiles a query's aggregation once it has run three times. The check was the first.
+        for _ in range(3):
+            for sql in kept.values(): ch(sql)
+        # Only the two fastest formulations on each table go on to the real timing.
+        for k, sql in kept.items(): T[k] = [min(timed(lambda: ch(sql)) for _ in range(2))]
+        for table, _ in TABLES:
+            for k in sorted((k for k in kept if k[0] == table), key=lambda k: T[k])[2:]: del kept[k]
+        for k in kept: T[k] = []
+        # One of each in turn, so that whatever else the machine does hits all of them.
         for _ in range(runs):
-            for i, ask in enumerate([lambda: blood(cmd)] + [lambda t=t: ch(q(t, now)[1]) for t, _ in TABLES]):
-                start = time.perf_counter(); ask(); T[i].append((time.perf_counter() - start) * 1000)
-        times[name] = [st.median(x) for x in T]
-    print(f"answers: {len(QUESTIONS) * len(TABLES) - wrong}/{len(QUESTIONS) * len(TABLES)} match\n")
-    print(f"median ms of {runs} runs\n{'':22}{'Blood':>8}{'CH by time':>12}{'CH by user':>12}")
-    for name, (b, a, c) in times.items(): print(f"{name:22}{b:8.0f}{a:12.0f}{c:12.0f}")
-    sys.exit(1 if wrong else 0)
+            T["Blood"].append(timed(lambda: blood(cmd)))
+            for k, sql in kept.items(): T[k].append(timed(lambda: ch(sql)))
+        m = {k: st.median(T[k]) for k in ["Blood", *kept]}
+        best = [min((m[k], k[1]) for k in kept if k[0] == table) for table, _ in TABLES]
+        fastest, how = min(best); where = [t for t, _ in TABLES][best.index((fastest, how))]
+        lines.append(f"{name:22}{m['Blood']:7.1f}" + "".join(f"{x:10.1f}" for x, _ in best) + f"{fastest / m['Blood']:8.2f}x  {where}, {how}")
+    print(f"answers: {checks - wrong}/{checks} match\n\nmedian ms of {runs} runs, ClickHouse's fastest formulation on each table\n"
+          f"{'':22}{'Blood':>7}{'by time':>10}{'by user':>10}{'by part.':>10}{'by kind':>10}{'lead':>9}  ClickHouse's best")
+    print("\n".join(lines)); sys.exit(1 if wrong else 0)
 finally:
     for s in servers: s.terminate(); s.wait()

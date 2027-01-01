@@ -3,6 +3,12 @@ namespace engine
 // Each analysis against a second, plainly different way of getting the same answer, on journeys that
 // fill several blocks, and small cases worked out by hand.
 
+// The tests keep events as triples of their own, sorted by comparison: (user, key, price and dur).
+priv fn ev_ts(e: (u64, u64, u64)) -> u64 { e.1 >> 16 }
+priv fn ev_kind(e: (u64, u64, u64)) -> u64 { (e.1 >> 8) & 255 }
+priv fn ev_price(e: (u64, u64, u64)) -> u64 { e.2 >> 32 }
+priv fn ev(user: u64, ts: u64, kind: u64, country: u64, price: u64, dur: u64) -> (u64, u64, u64) { (user, (ts << 16) | (kind << 8) | country, (price << 32) | dur) }
+
 const NUSERS: u64 = 20000
 const NDAYS: u64 = 60
 
@@ -110,7 +116,7 @@ test "reports count distinct users and buyers per row and again for the total" {
         if any_buy { buyers = buyers + 1 }
     }
     provide { std.tasks.PoolTasks } {
-        let (rows, total) = report(t, Scope.all(data_end(t)), Dimension.Time(Period.Week), Vec.filled<bool>(256, true))
+        let (rows, total) = report(t, Scope.all(data_end(t)), Dimension.Time(Period.Week), Vec.filled<bool>(256, true), true, false, true)
         assert rows.len() == want.len()
         let summed: u64 = 0
         for (w, got) in rows {
@@ -183,7 +189,7 @@ test "retention, sessions, rfm and segments match a walk over each user" {
         assert s.sessions == n && s.bounces == bounces && s.events == t.rows
         let buying: u64 = 0
         let paid: u64 = 0
-        for g in rfm(t, Scope.all(now)) { buying = buying + g.users; paid = paid + g.revenue }
+        for (_, g) in rfm(t, Scope.all(now)) { buying = buying + g.users; paid = paid + g.revenue }
         assert buying == buyers && paid == money
         let scope = Scope.all(now)
         scope.within = [Term.Did { kind: PURCHASE, least: 1, days: 0 }, Term.Did { kind: REFUND, least: 1, days: 0 }, Term.Not, Term.And, Term.Spent { least: 20000, days: 14 }, Term.Or]
@@ -355,7 +361,7 @@ test "rfm scores match ranking one buyer at a time" {
     }
     provide { std.tasks.PoolTasks } {
         assert want.len() > 3
-        for g in rfm(t, Scope.all(now)) { assert g.users == (want.lookup(g.name) ?? 0) }
+        for (name, g) in rfm(t, Scope.all(now)) { assert g.users == (want.lookup(name) ?? 0) }
     }
 }
 
@@ -399,5 +405,129 @@ test "buyers who all bought once just now are new, not lost" {
         assert say(t, "report users kind=purchase") == "range\tusers\ntotal\t10\n"
         assert say(t, "report conversion kind=view").starts_with("!")
         assert say(t, "report revenue from=1 to=4102444800000 compare").starts_with("!")
+    }
+}
+
+test "bitmaps and grouping give the same answers, and user numbers don't matter" {
+    let c = gen_journeys(5000, 70, 21)
+    let a = encode(c, 0)
+    let b = encode(spread_users(c), 0)
+    let t = table_of(a.data, a.index)
+    let u = table_of(b.data, b.index)
+    assert user_bound(t) <= 8192 && user_bound(u) > 67108864
+    provide { std.tasks.PoolTasks } {
+        // Large user numbers rule out bitmaps, and so does asking for sessions or a segment.
+        for by in ["", "by month", "by week", "by day", "by hour", "by weekday", "by country", "by kind"] {
+            for more in ["", "country=3", "from=2025-12-09 to=2026-01-20", "kind=cart"] {
+                let q = "report events,users,avg_duration ${by} ${more}"
+                assert say(t, q) == say(u, q) && !say(t, q).starts_with("!")
+                let money = "report users,buyers,orders,revenue,refunds ${by} ${if more == "kind=cart" { "" } else { more }}"
+                assert say(t, money) == say(u, money) && say(t, money) == say(t, "${money} where not did 99")
+            }
+        }
+        for q in ["segment did cart >= 2 in 30d and not did purchase in 30d", "segment not did purchase", "segment spent >= 9000 or did 99", "funnel view>cart>purchase", "retention first=signup", "retention period=month periods=3", "sessions", "paths", "rfm"] {
+            assert say(t, q) == say(u, q) && !say(t, q).starts_with("!")
+        }
+    }
+}
+
+test "medians match sorting, whatever the size of the values" {
+    provide { std.tasks.PoolTasks } {
+        for bits in [1u64, 8, 16, 17, 40, 63] {
+            for n in [1u64, 2, 7, 5000] {
+                let all = Vec.new<u64>()
+                let lists = [Vec.new<u64>(), Vec.new<u64>(), Vec.new<u64>()]
+                for i in 0..n { let x = mix64(i + bits) >> (64 - bits); all.push(x); lists[i % 3].push(x) }
+                all.sort()
+                assert (median(lists.to_vec()) ?? std.u64.MAX) == all[n / 2]
+            }
+        }
+    }
+}
+
+/// Whether a user's whole history meets condition number `which` of the test below.
+priv fn meets(run: [(u64, u64, u64)], which: u64, now: u64) -> bool {
+    let carts: u64 = 0
+    let recent: u64 = 0
+    let bought = false
+    let paid: u64 = 0
+    for e in run {
+        if ev_kind(e) == CART { carts = carts + 1 }
+        if ev_kind(e) == PURCHASE { bought = true; paid = paid + ev_price(e); if ev_ts(e) >= now - 30 * DAY_MS { recent = recent + 1 } }
+    }
+    match which { 0 => !bought, 1 => carts >= 2 && recent == 0, 2 => paid >= 9000, _ => !(carts >= 1) || bought }
+}
+
+test "segments match a walk in every scope, for small and large user numbers" {
+    let c = gen_journeys(4000, 70, 33)
+    let a = encode(c, 0)
+    let b = encode(spread_users(c), 0)
+    let t = table_of(a.data, a.index)
+    let u = table_of(b.data, b.index)
+    let users = by_user(c)
+    let now = data_end(t)
+    let conditions = ["not did purchase", "did cart >= 2 and not did purchase in 30d", "spent >= 9000", "not did cart or did purchase"]
+    let from = BASE_MS + 20 * DAY_MS
+    provide { std.tasks.PoolTasks } {
+        for w in 0..4u64 {
+            for (range, country, since) in [("", 256u64, 0u64), ("country=3", 3u64, 0u64), ("from=2025-12-21", 256u64, from), ("country=3 from=2025-12-21", 3u64, from)] {
+                let all: u64 = 0
+                let hit: u64 = 0
+                let money: u64 = 0
+                let events: u64 = 0
+                for run in users {
+                    let seen: u64 = 0
+                    let paid: u64 = 0
+                    for e in run {
+                        if ev_ts(e) < since || country <= 255 && (e.1 & 255) != country { continue }
+                        seen = seen + 1
+                        if ev_kind(e) == PURCHASE { paid = paid + ev_price(e) }
+                    }
+                    if seen == 0 { continue }
+                    all = all + 1
+                    if meets(run, w, now) { hit = hit + 1; money = money + paid; events = events + seen }
+                }
+                assert hit > 0 && hit < all
+                for x in [t.clone(), u.clone()] {
+                    assert say(x, "segment ${range} ${conditions[w]}").ends_with("\n${hit}\t${all}\t${percent_text(hit, all)}\t${money}\n")
+                    assert say(x, "report events,users,revenue ${range} where ${conditions[w]}") == "range\tevents\tusers\trevenue\ntotal\t${events}\t${hit}\t${money}\n"
+                    assert say(x, "report events,users,revenue,sessions ${range} where ${conditions[w]}").contains("\ntotal\t${events}\t${hit}\t${money}\t")
+                }
+            }
+        }
+    }
+}
+
+test "retention counts only the kinds asked for, as a walk does" {
+    let c = gen_journeys(4000, 70, 34)
+    let pk = encode(c, 0)
+    let t = table_of(pk.data, pk.index)
+    let users = by_user(c)
+    provide { std.tasks.PoolTasks } {
+        for (first, again) in [(SIGNUP, CART), (256u64, PURCHASE), (CART, CART), (VIEW, 256u64), (256u64, 256u64)] {
+            for by in [Period.Day, Period.Week] {
+                let sizes = Map.new<u64, u64>()
+                let back = Map.new<u64, u64>()
+                for run in users {
+                    let began = false
+                    let cohort: u64 = 0
+                    let hit = Vec.filled<bool>(4, false)
+                    for e in run {
+                        let p = period_index(ev_ts(e), by)
+                        if !began { if first > 255 || ev_kind(e) == first { began = true; cohort = p } }
+                        else if (again > 255 || ev_kind(e) == again) && p - cohort < 4 { hit[p - cohort] = true }
+                    }
+                    if !began { continue }
+                    sizes.insert(cohort, (sizes.lookup(cohort) ?? 0) + 1)
+                    for l in 1..4u64 { if hit[l] { back.insert(cohort * 4 + l, (back.lookup(cohort * 4 + l) ?? 0) + 1) } }
+                }
+                let got = retention(t, Scope.all(data_end(t)), by, 3, first, again)
+                assert got.len() == sizes.len()
+                for x in got {
+                    assert x.size == (sizes.lookup(x.period) ?? 0)
+                    for l in 1..4u64 { assert x.back[l - 1] == (back.lookup(x.period * 4 + l) ?? 0) }
+                }
+            }
+        }
     }
 }

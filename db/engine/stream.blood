@@ -2,42 +2,91 @@ namespace engine
 
 // The one primitive behind every user-level analysis: the events of each user, in time order.
 //
-// Workers decode blocks in parallel and scatter rows into partitions by user, each worker into its
-// own lists, so nothing is locked. Then the partitions are sorted in parallel. A user is wholly in
-// one partition, so an analysis can work on partitions independently and add up the results.
+// Blocks are sorted by time, so nothing has to be sorted to get there. Each block is scattered into
+// partitions by a hash of the user, keeping its order. Then each partition collects its pieces block
+// by block and places every event behind the previous one of the same user. Both steps take time
+// proportional to the rows, run on all cores and share nothing. Only users whose events arrived late,
+// in blocks that overlap, need their own few events put in order.
 //
-// An event is a triple that sorts by (user, time): the user, `ts << 16 | kind << 8 | country`, and
-// `price << 32 | dur`. Events with the same user and timestamp are ordered by kind, so answers don't
-// depend on the order in which rows arrived.
+// An event is a key, `ts << 16 | kind << 8 | country`, which sorts by time, and its price and dur if
+// the analysis asks for them. Events of a user with the same timestamp are ordered by kind, so
+// answers don't depend on the order in which rows arrived.
 
-pub const STREAMS: u64 = 64
+const SPLIT_BITS: u32 = 9
+pub const SPLITS: u64 = 512
 
-@inline(always) pub fn ev_ts(e: (u64, u64, u64)) -> u64 { e.1 >> 16 }
-@inline(always) pub fn ev_kind(e: (u64, u64, u64)) -> u64 { (e.1 >> 8) & 255 }
-@inline(always) pub fn ev_country(e: (u64, u64, u64)) -> u64 { e.1 & 255 }
-@inline(always) pub fn ev_price(e: (u64, u64, u64)) -> u64 { e.2 >> 32 }
-@inline(always) pub fn ev_dur(e: (u64, u64, u64)) -> u64 { e.2 & 0xffffffff }
+@inline(always) pub fn key_ts(k: u64) -> u64 { k >> 16 }
+@inline(always) pub fn key_kind(k: u64) -> u64 { (k >> 8) & 255 }
+@inline(always) pub fn key_country(k: u64) -> u64 { k & 255 }
 
-pub fn ev(user: u64, ts: u64, kind: u64, country: u64, price: u64, dur: u64) -> (u64, u64, u64) {
-    (user, (ts << 16) | (kind << 8) | country, (price << 32) | dur)
+/// Which rows and columns to read. `to` is exclusive. `kinds` has 256 entries; `country` above 255
+/// means any.
+pub struct Scan { from: u64, to: u64, kinds: Vec<bool>, country: u64, users: UserSet, price: bool, dur: bool }
+
+/// The seed of the hash tables keyed by user. The server makes it random at start, so that nobody can
+/// send user numbers picked to collide.
+pub fn table_seed() -> u64 { std.sync.latch_process_seed(0x9e3779b97f4a7c15) }
+
+/// A well-mixed 64-bit hash; use its top bits.
+@inline(always) @overflow(wrap) priv fn mix_seeded(x: u64, seed: u64) -> u64 {
+    let y = (x ^ seed) * 0xbf58476d1ce4e5b9
+    (y ^ (y >> 32)) * 0x94d049bb133111eb
 }
 
-/// Which rows to read. `to` is exclusive. `kinds` has 256 entries; `country` above 255 means any.
-pub struct Scan { from: u64, to: u64, kinds: Vec<bool>, country: u64 }
+/// Some users, or with `flip` all but those. A bitmap if user numbers are small enough, otherwise an
+/// open-addressing table of `user + 1`, with a bitmap of hashes in front that turns most others away.
+/// With neither, nobody is listed.
+pub struct UserSet { flip: bool, bits: Vec<u64>, table: Vec<u64>, hashes: Vec<u64>, seed: u64, shift: u64 }
 
-pub fn Scan.all() -> Scan { Scan { from: 0, to: std.u64.MAX, kinds: Vec.filled<bool>(256, true), country: 256 } }
+pub fn everyone() -> UserSet { UserSet { flip: true, bits: Vec.new<u64>(), table: Vec.new<u64>(), hashes: Vec.new<u64>(), seed: 0, shift: 0 } }
 
-priv fn empty_parts() -> Vec<Vec<(u64, u64, u64)>> {
-    let v = Vec.new<Vec<(u64, u64, u64)>>()
-    for _ in 0..STREAMS { v.push(Vec.new<(u64, u64, u64)>()) }
-    v
+/// The users listed, or with `flip` the others, among those of `t`.
+pub fn user_set(t: Table, lists: Vec<Vec<u32>>, flip: bool) -> UserSet {
+    let out = everyone()
+    out.flip = flip
+    if bitmap_fits(t, 1) {
+        out.bits = Vec.filled<u64>(user_bound(t) / 64 + 1, 0)
+        for l in lists { mark_users(mut out.bits, l) }
+        return out
+    }
+    let n: u64 = 0
+    for l in lists { n = n + l.len() }
+    let bits: u64 = 10
+    while (1u64 << bits) < n * 2 { bits = bits + 1 }
+    let mask = (1u64 << bits) - 1
+    out.seed = table_seed()
+    out.shift = 64 - bits
+    out.table = Vec.filled<u64>(1u64 << bits, 0)
+    // Eight bits of bitmap per slot, so at least 16 per user.
+    out.hashes = Vec.filled<u64>(1u64 << (bits - 3), 0)
+    for l in lists { for u in l {
+        let x = mix_seeded(u.to_u64(), out.seed)
+        let y = x >> (out.shift - 3)
+        out.hashes[y >> 6] = out.hashes[y >> 6] | (1u64 << (y & 63))
+        let h = x >> out.shift
+        while out.table[h] != 0 { h = (h + 1) & mask }
+        out.table[h] = u.to_u64() + 1
+    } }
+    out
 }
 
-pub fn stream_ids() -> Vec<u64> {
-    let v = Vec.new<u64>()
-    for i in 0..STREAMS { v.push(i) }
-    v
+@inline(always) priv fn is_everyone(s: UserSet) -> bool { s.flip && s.bits.len() == 0 && s.table.len() == 0 }
+
+@inline(always) priv fn has_user(s: UserSet, u: u32) -> bool {
+    if s.bits.len() > 0 { return ((s.bits[(u >> 6).to_u64()] >> (u & 63).to_u64()) & 1 == 1) != s.flip }
+    if s.table.len() == 0 { return s.flip }
+    let x = mix_seeded(u.to_u64(), s.seed)
+    let y = x >> (s.shift - 3)
+    if (s.hashes[y >> 6] >> (y & 63)) & 1 == 0 { return s.flip }
+    let mask = s.table.len() - 1
+    let h = x >> s.shift
+    let want = u.to_u64() + 1
+    while s.table[h] != 0 && s.table[h] != want { h = (h + 1) & mask }
+    (s.table[h] == want) != s.flip
 }
+
+/// One block's matching events, those of partition `p` at `starts[p]..starts[p + 1]`.
+pub struct Shard { starts: Vec<u32>, keys: Vec<u64>, users: Vec<u32>, price: Vec<u32>, dur: Vec<u32> }
 
 /// The time just after the newest row: what "now" means for a lookback like `last=7d`.
 pub fn data_end(t: Table) -> u64 {
@@ -46,58 +95,536 @@ pub fn data_end(t: Table) -> u64 {
     end
 }
 
-/// The matching rows, partitioned by user and sorted.
-pub fn streams(t: Table, s: Scan) -> Vec<Vec<(u64, u64, u64)>> needs { std.tasks.Tasks } {
-    let workers = Vec.new<u64>()
-    for i in 0..std.num.max(1, std.tasks.Tasks.width()) { workers.push(i) }
-    let next = std.sync.Atomic.new<u64>(0)
-    let nb = blocks(t)
-    let local = std.tasks.par_map(workers, { _w =>
-        let out = empty_parts()
-        let user = Vec.filled<u32>(CHUNK, 0)
-        let dur = Vec.filled<u32>(CHUNK, 0)
-        let price = Vec.filled<u32>(CHUNK, 0)
-        let kind = Vec.filled<u8>(CHUNK, 0)
-        let country = Vec.filled<u8>(CHUNK, 0)
-        let b = next.fetch_add(1, std.sync.Ordering.Relaxed)
-        while b < nb {
-            if zone(t, b, 1) >= s.from && zone(t, b, 0) < s.to {
-                let n = block_rows(t, b)
-                let ts = block_ts(t, b)
-                let k: u64 = 0
-                while k * CHUNK < n {
-                    chunk32(t, b, USER, k, mut user)
-                    chunk32(t, b, DUR, k, mut dur)
-                    chunk32(t, b, PRICE, k, mut price)
-                    chunk8(t, b, KIND, k, mut kind)
-                    chunk8(t, b, COUNTRY, k, mut country)
-                    for i in 0..std.num.min(CHUNK, n - k * CHUNK) {
-                        let at = ts[k * CHUNK + i]
-                        let what = kind[i].to_u64()
-                        let place = country[i].to_u64()
-                        if at >= s.from && at < s.to && s.kinds[what] && (s.country > 255 || s.country == place) {
-                            let u = user[i].to_u64()
-                            out[mix64(u) % STREAMS].push(ev(u, at, what, place, price[i].to_u64(), dur[i].to_u64()))
-                        }
-                    }
-                    k = k + 1
-                }
+/// The time of the oldest row, or 0 if there are none.
+pub fn data_start(t: Table) -> u64 {
+    let start: u64 = std.u64.MAX
+    for b in 0..blocks(t) { start = std.num.min(start, zone(t, b, 0)) }
+    if start == std.u64.MAX { 0u64 } else { start }
+}
+
+@inline(always) priv fn split_of(user: u32) -> u64 { (hash32(user, SCAN_MUL) >> (32 - SPLIT_BITS)).to_u64() }
+
+/// A worker's buffers for one block.
+priv struct Rows { keys: Vec<u64>, users: Vec<u32>, price: Vec<u32>, dur: Vec<u32>, a: Vec<u32>, k: Vec<u8>, c: Vec<u8>, at: Vec<u32>, pick: Vec<u32> }
+
+priv fn new_rows() -> Rows {
+    Rows {
+        keys: Vec.filled<u64>(BLOCK, 0), users: Vec.filled<u32>(BLOCK, 0), price: Vec.filled<u32>(BLOCK, 0), dur: Vec.filled<u32>(BLOCK, 0),
+        a: Vec.filled<u32>(CHUNK, 0), k: Vec.filled<u8>(CHUNK, 0), c: Vec.filled<u8>(CHUNK, 0), at: Vec.filled<u32>(SPLITS, 0), pick: Vec.filled<u32>(CHUNK, 0),
+    }
+}
+
+/// Adds one chunk's kinds and countries to its timestamps.
+@overflow(wrap) priv fn make_keys(mut keys: [u64], kind: [u8], country: [u8]) {
+    let n = keys.len()
+    let ks = kind[0..n]
+    let cs = country[0..n]
+    for i in 0..n { keys[i] = (keys[i] << 16) | (ks[i].to_u64() << 8) | cs[i].to_u64() }
+}
+
+/// Decodes block `b` into `r` and returns its rows.
+priv fn read_block(t: Table, b: u64, s: Scan, mut r: Rows) -> u64 {
+    let n = block_rows(t, b)
+    block_ts_into(t, b, mut r.keys, mut r.a)
+    let k: u64 = 0
+    while k * CHUNK < n {
+        let at = k * CHUNK
+        let m = std.num.min(CHUNK, n - at)
+        chunk8(t, b, KIND, k, mut r.k)
+        chunk8(t, b, COUNTRY, k, mut r.c)
+        make_keys(mut r.keys.items.slice_mut(at, at + m), r.k, r.c)
+        chunk32(t, b, USER, k, mut r.users.items.slice_mut(at, at + CHUNK))
+        if s.price { chunk32(t, b, PRICE, k, mut r.price.items.slice_mut(at, at + CHUNK)) }
+        if s.dur { chunk32(t, b, DUR, k, mut r.dur.items.slice_mut(at, at + CHUNK)) }
+        k = k + 1
+    }
+    n
+}
+
+/// Lists in `pick` which rows of a chunk are of a chosen kind.
+@overflow(wrap) priv fn pick_kinds(kind: [u8], kinds: [bool], mut pick: [u32]) -> u64 {
+    let m: u64 = 0
+    for i in 0..kind.len() {
+        pick[m] = i.to_u32()
+        m = m + (if kinds[kind[i].to_u64()] { 1u64 } else { 0u64 })
+    }
+    m
+}
+
+/// Gathers the picked values behind the first `to` of `out`.
+priv fn gather(from: [u32], pick: [u32], mut out: [u32], to: u64) { for i in 0..pick.len() { out[to + i] = from[pick[i].to_u64()] } }
+
+/// Decodes the matching rows of block `b` into `r` and returns how many there are. Which rows those
+/// are is settled first, so only what is kept gets moved.
+@overflow(wrap) priv fn read_some(t: Table, b: u64, s: Scan, every_kind: bool, mut r: Rows) -> u64 {
+    let n = block_rows(t, b)
+    let inside = zone(t, b, 0) >= s.from && zone(t, b, 1) < s.to
+    let any_user = is_everyone(s.users)
+    block_ts_into(t, b, mut r.keys, mut r.a)
+    let out: u64 = 0
+    let base: u64 = 0
+    while base < n {
+        let rows = std.num.min(CHUNK, n - base)
+        let k = base / CHUNK
+        chunk8(t, b, KIND, k, mut r.k)
+        chunk8(t, b, COUNTRY, k, mut r.c)
+        let m = rows
+        if every_kind { for i in 0..rows { r.pick[i] = i.to_u32() } } else { m = pick_kinds(r.k.view_of()[0..rows], s.kinds, mut r.pick) }
+        if !inside || s.country <= 255 {
+            let j: u64 = 0
+            for x in 0..m {
+                let i = r.pick[x]
+                let at = r.keys[base + i.to_u64()]
+                r.pick[j] = i
+                if at >= s.from && at < s.to && (s.country > 255 || r.c[i.to_u64()].to_u64() == s.country) { j = j + 1 }
             }
-            b = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            m = j
+        }
+        if m > 0 {
+            chunk32(t, b, USER, k, mut r.a)
+            if !any_user {
+                let j: u64 = 0
+                for x in 0..m {
+                    let i = r.pick[x]
+                    r.pick[j] = i
+                    if has_user(s.users, r.a[i.to_u64()]) { j = j + 1 }
+                }
+                m = j
+            }
+            let pick = r.pick.view_of()[0..m]
+            gather(r.a, pick, mut r.users, out)
+            // Rows only move towards the front, so the timestamps still to be read stay intact.
+            for x in 0..m {
+                let i = pick[x].to_u64()
+                r.keys[out + x] = (r.keys[base + i] << 16) | (r.k[i].to_u64() << 8) | r.c[i].to_u64()
+            }
+            if s.price && m > 0 { chunk32(t, b, PRICE, k, mut r.a); gather(r.a, pick, mut r.price, out) }
+            if s.dur && m > 0 { chunk32(t, b, DUR, k, mut r.a); gather(r.a, pick, mut r.dur, out) }
+            out = out + m
+        }
+        base = base + CHUNK
+    }
+    out
+}
+
+@overflow(wrap) priv fn scatter(mut r: Rows, n: u64, s: Scan) -> Shard {
+    let starts = Vec.filled<u32>(SPLITS + 1, 0)
+    for i in 0..n { let p = split_of(r.users[i]) + 1; starts[p] = starts[p] + 1 }
+    for p in 0..SPLITS { starts[p + 1] = starts[p + 1] + starts[p]; r.at[p] = starts[p] }
+    let keys = Vec.filled<u64>(n, 0)
+    let users = Vec.filled<u32>(n, 0)
+    let price = Vec.filled<u32>(if s.price { n } else { 0u64 }, 0)
+    let dur = Vec.filled<u32>(if s.dur { n } else { 0u64 }, 0)
+    for i in 0..n {
+        let u = r.users[i]
+        let p = split_of(u)
+        let j = r.at[p].to_u64()
+        r.at[p] = r.at[p] + 1
+        keys[j] = r.keys[i]
+        users[j] = u
+        if s.price { price[j] = r.price[i] }
+        if s.dur { dur[j] = r.dur[i] }
+    }
+    Shard { starts, keys, users, price, dur }
+}
+
+priv fn all_of(kinds: [bool]) -> bool { let any = true; for k in kinds { any = any && k }; any }
+
+/// Whether every row of block `b` matches.
+pub fn whole(t: Table, b: u64, s: Scan, every_kind: bool) -> bool {
+    every_kind && s.country > 255 && zone(t, b, 0) >= s.from && zone(t, b, 1) < s.to && is_everyone(s.users)
+}
+
+/// Decodes block `b`'s matching rows: `r`'s first ones, as many as it returns.
+priv fn read_matching(t: Table, b: u64, s: Scan, every_kind: bool, mut r: Rows) -> u64 {
+    if whole(t, b, s, every_kind) { read_block(t, b, s, mut r) } else { read_some(t, b, s, every_kind, mut r) }
+}
+
+/// Drops rows that tell retention nothing new: another event of a user in the same period, unless it
+/// is of kind `first`, and only if what stays is of a kind that counts as coming back. A block is in
+/// time order, so the earliest one stays. `seen` holds `user << 32 | period + 1`, one per slot.
+priv fn thin(mut r: Rows, n: u64, t: Thin, mut seen: [u64]) -> u64 {
+    for i in 0..seen.len() { seen[i] = 0 }
+    let m: u64 = 0
+    for i in 0..n {
+        let k = r.keys[i]
+        let u = r.users[i]
+        let kind = key_kind(k)
+        let h = (hash32(u, MERGE_MUL) >> 16).to_u64()
+        let mine = (u.to_u64() << 32) | (t.days.index(key_ts(k)) + 1)
+        if seen[h] == mine && kind != t.first { continue }
+        if t.again > 255 || kind == t.again { seen[h] = mine }
+        r.keys[m] = k
+        r.users[m] = u
+        m = m + 1
+    }
+    m
+}
+
+pub struct Thin { days: Calendar, first: u64, again: u64 }
+
+/// The matching rows of every block that has any, scattered by user.
+pub fn shards(t: Table, s: Scan) -> Vec<Shard> needs { std.tasks.Tasks } { shards_thinned(t, s, .None) }
+
+pub fn shards_thinned(t: Table, s: Scan, less: Option<Thin>) -> Vec<Shard> needs { std.tasks.Tasks } {
+    let any = all_of(s.kinds)
+    let ids = Vec.new<u64>()
+    for b in 0..blocks(t) { if zone(t, b, 1) >= s.from && zone(t, b, 0) < s.to { ids.push(b) } }
+    let next = std.sync.Atomic.new<u64>(0)
+    let parts = std.tasks.par_map(workers(), { _w =>
+        let r = new_rows()
+        let seen = Vec.filled<u64>(if less is .Some(_) { 65536u64 } else { 0u64 }, 0)
+        let out = Vec.new<(u64, Shard)>()
+        let i = claim(next)
+        while i < ids.len() {
+            let n = read_matching(t, ids[i], s, any, mut r)
+            if less is .Some(x) { n = thin(mut r, n, x, mut seen.view_of_mut()) }
+            out.push((i, scatter(mut r, n, s)))
+            i = claim(next)
         }
         out
     })
-    std.tasks.par_map_dynamic(stream_ids(), 1, { p =>
-        let all = Vec.new<(u64, u64, u64)>()
-        for w in 0..local.len() { for e in local[w][p] { all.push(e) } }
-        all.sort()
-        all
-    })
+    // Back into block order, which is what keeps every user's events in time order.
+    let slots = Vec.new<Option<Shard>>()
+    for _ in 0..ids.len() { slots.push(.None) }
+    for list in move parts { for (i, x) in move list { slots[i] = .Some(move x) } }
+    let all = Vec.with_capacity<Shard>(ids.len())
+    for x in move slots { if move x is .Some(y) { all.push(move y) } }
+    all
 }
 
-/// Where the run of events of the user at `at` ends.
-@inline(always) pub fn run_end(part: [(u64, u64, u64)], at: u64) -> u64 {
-    let j = at + 1
-    while j < part.len() && part[j].0 == part[at].0 { j = j + 1 }
-    j
+/// One partition's events, user by user: user `u` of `users` has those at `starts[u]..starts[u + 1]`.
+/// A worker reuses one of these for all its partitions.
+pub struct Grouped { users: u64, ids: Vec<u32>, starts: Vec<u32>, keys: Vec<u64>, price: Vec<u32>, dur: Vec<u32>, slot: Vec<u32>, table: Vec<u64>, seed: u64, at: Vec<u32> }
+
+pub fn Grouped.new() -> Grouped {
+    Grouped {
+        users: 0, ids: Vec.new<u32>(), starts: Vec.new<u32>(), keys: Vec.new<u64>(), price: Vec.new<u32>(), dur: Vec.new<u32>(),
+        slot: Vec.new<u32>(), table: Vec.filled<u64>(1024, 0), seed: table_seed(), at: Vec.new<u32>(),
+    }
+}
+
+priv fn at_least32(mut v: Vec<u32>, n: u64) { if v.len() < n { v = Vec.filled<u32>(n + n / 4, 0) } }
+
+/// Numbers the users of some events in order of appearance, continuing from `known`, counts each
+/// one's events in `counts` and notes their number in `slot`. `table` maps a user to its number plus
+/// one, as `user << 32 | number`. Returns the users known now, or `None` if the table is half full.
+@overflow(wrap) priv fn number_users(users: [u32], mut slot: [u32], mut table: [u64], seed: u64, mut counts: [u32], mut ids: [u32], known: u64) -> Option<u64> {
+    let n = users.len()
+    let mask = table.len() - 1
+    let limit = table.len() / 4
+    let shift = 65 - bits_for(table.len())
+    let m = known
+    for i in 0..n {
+        let u = users[i]
+        let h = mix_seeded(u.to_u64(), seed) >> shift
+        let e = table[h]
+        while e != 0 && (e >> 32).to_u32() != u { h = (h + 1) & mask; e = table[h] }
+        if e == 0 {
+            if m == limit { return .None }
+            counts[m] = 0
+            ids[m] = u
+            m = m + 1
+            e = (u.to_u64() << 32) | m
+            table[h] = e
+        }
+        let j = (e & 0xffffffff) - 1
+        slot[i] = j.to_u32()
+        counts[j] = counts[j] + 1
+    }
+    .Some(m)
+}
+
+/// Puts each key where its user's next one goes.
+@overflow(wrap) priv fn place64(from: [u64], slot: [u32], mut at: [u32], mut to: [u64]) {
+    let n = slot.len()
+    let xs = from[0..n]
+    for i in 0..n {
+        let u = slot[i].to_u64()
+        let j = at[u]
+        at[u] = j + 1
+        to[j.to_u64()] = xs[i]
+    }
+}
+
+/// The same with a price and dur alongside, whichever there are.
+@overflow(wrap) priv fn place_more(x: Shard, lo: u64, slot: [u32], mut at: [u32], mut keys: [u64], mut price: [u32], mut dur: [u32]) {
+    let paid = x.price.len() > 0
+    let timed = x.dur.len() > 0
+    for i in 0..slot.len() {
+        let u = slot[i].to_u64()
+        let j = at[u].to_u64()
+        at[u] = at[u] + 1
+        keys[j] = x.keys[lo + i]
+        if paid { price[j] = x.price[lo + i] }
+        if timed { dur[j] = x.dur[lo + i] }
+    }
+}
+
+/// Collects partition `p`.
+@overflow(wrap) pub fn group(mut g: Grouped, parts: [Shard], p: u64, s: Scan) {
+    let n: u64 = 0
+    for x in parts { n = n + (x.starts[p + 1] - x.starts[p]).to_u64() }
+    at_least32(mut g.slot, n)
+    if g.keys.len() < n { g.keys = Vec.filled<u64>(n + n / 4, 0) }
+    if s.price { at_least32(mut g.price, n) }
+    if s.dur { at_least32(mut g.dur, n) }
+    // Partitions are much alike, so the table soon has the right size and stays that way.
+    loop {
+        if g.table.len() > 0 { let t = g.table.view_of_mut(); for i in 0..t.len() { t[i] = 0 } }
+        at_least32(mut g.at, g.table.len() / 2)
+        at_least32(mut g.ids, g.table.len() / 2)
+        let base: u64 = 0
+        let known: Option<u64> = .Some(0)
+        for x in parts {
+            let lo = x.starts[p].to_u64()
+            let hi = x.starts[p + 1].to_u64()
+            if known is .Some(m) { known = number_users(x.users.view_of()[lo..hi], mut g.slot.items.slice_mut(base, base + hi - lo), mut g.table.view_of_mut(), g.seed, mut g.at.view_of_mut(), mut g.ids.view_of_mut(), m) }
+            base = base + hi - lo
+        }
+        if known is .Some(m) { g.users = m; break }
+        g.table = Vec.filled<u64>(g.table.len() * 2, 0)
+    }
+    at_least32(mut g.starts, g.users + 1)
+    // `at` holds each user's count; make it where their next event goes.
+    let sum: u32 = 0
+    for u in 0..g.users { let c = g.at[u]; g.starts[u] = sum; g.at[u] = sum; sum = sum + c }
+    g.starts[g.users] = sum
+    let base: u64 = 0
+    for x in parts {
+        let lo = x.starts[p].to_u64()
+        let m = x.starts[p + 1].to_u64() - lo
+        let slot = g.slot.view_of()[base..base + m]
+        if s.price || s.dur { place_more(x, lo, slot, mut g.at.view_of_mut(), mut g.keys.view_of_mut(), mut g.price.view_of_mut(), mut g.dur.view_of_mut()) }
+        else { place64(x.keys.view_of()[lo..lo + m], slot, mut g.at.view_of_mut(), mut g.keys.view_of_mut()) }
+        base = base + m
+    }
+    for u in 0..g.users {
+        let a = g.starts[u].to_u64()
+        let b = g.starts[u + 1].to_u64()
+        if !in_order(g.keys.view_of()[a..b]) { sort_run(mut g, a, b, s) }
+    }
+}
+
+@inline(always) priv fn in_order(k: [u64]) -> bool {
+    let ok = true
+    for i in 1..std.num.max(k.len(), 1) { ok = ok && k[i - 1] <= k[i] }
+    ok
+}
+
+/// Puts one user's events in order.
+@inline(never) priv fn sort_run(mut g: Grouped, a: u64, b: u64, s: Scan) {
+    let v = Vec.with_capacity<(u64, u64)>(b - a)
+    for i in a..b { v.push((g.keys[i], ((if s.price { g.price[i] } else { 0u32 }).to_u64() << 32) | (if s.dur { g.dur[i] } else { 0u32 }).to_u64())) }
+    v.sort()
+    for i in a..b {
+        g.keys[i] = v[i - a].0
+        if s.price { g.price[i] = (v[i - a].1 >> 32).to_u32() }
+        if s.dur { g.dur[i] = (v[i - a].1 & 0xffffffff).to_u32() }
+    }
+}
+
+/// The value at rank `n / 2` of all the lists together, without sorting them: count values by their
+/// top bits, then look only at those that share the median's.
+pub fn median(lists: Vec<Vec<u64>>) -> Option<u64> needs { std.tasks.Tasks } {
+    let n: u64 = 0
+    for l in lists { n = n + l.len() }
+    if n == 0 { return .None }
+    let most: u64 = 0
+    for m in std.tasks.par_map(lists, { l => largest(l) }) { most = std.num.max(most, m) }
+    let shift = std.num.max(bits_for(most), 16) - 16
+    let counts = std.tasks.par_map(lists, { l => top_counts(l, shift) })
+    let left = n / 2
+    let bucket: u64 = 0
+    loop {
+        let c: u64 = 0
+        for x in counts { c = c + x[bucket].to_u64() }
+        if left < c { break }
+        left = left - c
+        bucket = bucket + 1
+    }
+    if shift == 0 { return .Some(bucket) }
+    let near = Vec.new<u64>()
+    for l in lists { for x in l { if x >> shift == bucket { near.push(x) } } }
+    near.sort()
+    .Some(near[left])
+}
+
+priv fn largest(l: [u64]) -> u64 { let m: u64 = 0; for x in l { m = std.num.max(m, x) }; m }
+
+@overflow(wrap) priv fn top_counts(l: [u64], shift: u64) -> Vec<u32> {
+    let c = Vec.filled<u32>(65536, 0)
+    for x in l { let j = x >> shift; c[j] = c[j] + 1 }
+    c
+}
+
+/// Largest user number that `count_users` will make a bitmap for: 8 MB per worker.
+const MAX_BIT: u64 = 67108864
+
+/// Whether `cells` bitmaps with a bit for every user number are cheap, next to the rows there are.
+pub fn bitmap_fits(t: Table, cells: u64) -> bool {
+    let top = user_bound(t)
+    top <= MAX_BIT && cells <= 65536 && cells * (top / 64 + 1) <= std.num.min(BITMAP_WORDS, 1024 + t.rows / 8)
+}
+
+/// Words of bitmap per worker: 16 MB.
+const BITMAP_WORDS: u64 = 2097152
+
+/// A number above every user's, from each block's base and bit width.
+pub fn user_bound(t: Table) -> u64 {
+    let top: u64 = 1
+    for b in 0..blocks(t) { top = std.num.max(top, meta(t, b, USER, 1) + (1u64 << meta(t, b, USER, 3))) }
+    top
+}
+
+/// How many distinct users the matching rows have.
+pub fn count_users(t: Table, s: Scan) -> u64 needs { std.tasks.Tasks } {
+    let top = user_bound(t)
+    if !bitmap_fits(t, 1) { return count_listed(t, s) }
+    let every_kind = all_of(s.kinds)
+    let nb = blocks(t)
+    let next = std.sync.Atomic.new<u64>(0)
+    let maps = std.tasks.par_map(workers(), { _w =>
+        let bits = Vec.filled<u64>(top / 64 + 1, 0)
+        let r = new_rows()
+        let b = claim(next)
+        while b < nb {
+            if zone(t, b, 1) >= s.from && zone(t, b, 0) < s.to {
+                let n = read_users(t, b, s, every_kind, mut r)
+                mark_users(mut bits, r.users.view_of()[0..n])
+            }
+            b = claim(next)
+        }
+        bits
+    })
+    let n: u64 = 0
+    for i in 0..top / 64 + 1 {
+        let x: u64 = 0
+        for m in maps { x = x | m[i] }
+        n = n + std.u64.popcount(x)
+    }
+    n
+}
+
+/// Like `read_matching` when only the users matter.
+priv fn read_users(t: Table, b: u64, s: Scan, every_kind: bool, mut r: Rows) -> u64 {
+    if !whole(t, b, s, every_kind) { return read_matching(t, b, s, every_kind, mut r) }
+    let n = block_rows(t, b)
+    let k: u64 = 0
+    while k * CHUNK < n { chunk32(t, b, USER, k, mut r.users.items.slice_mut(k * CHUNK, k * CHUNK + CHUNK)); k = k + 1 }
+    n
+}
+
+/// The same count for large user numbers.
+priv fn count_listed(t: Table, s: Scan) -> u64 needs { std.tasks.Tasks } {
+    let every_kind = all_of(s.kinds)
+    let nb = blocks(t)
+    let next = std.sync.Atomic.new<u64>(0)
+    let lists = std.tasks.par_map(workers(), { _w =>
+        let r = new_rows()
+        let out = Seen.new()
+        let recent = Vec.filled<u32>(16384, 0)
+        // Zero means user 0 in its own slot, so that one must start as something else.
+        recent[0] = 1
+        let b = claim(next)
+        while b < nb {
+            if zone(t, b, 1) >= s.from && zone(t, b, 0) < s.to {
+                let n = read_users(t, b, s, every_kind, mut r)
+                // Most rows repeat a user seen just before. Dropping those without a branch beats `note`.
+                let m = fresh_users(mut r.users.items.slice_mut(0, n), mut recent)
+                for u in r.users.view_of()[0..m] { out.lists[split_of(u)].push(u.to_u64() << 32) }
+            }
+            b = claim(next)
+        }
+        out.lists
+    })
+    distinct(lists, 1).users[0]
+}
+
+/// Moves users that differ from the last one in their slot of `recent` to the front.
+@overflow(wrap) priv fn fresh_users(mut users: [u32], mut recent: [u32]) -> u64 {
+    let m: u64 = 0
+    for i in 0..users.len() {
+        let u = users[i]
+        let h = (hash32(u, MERGE_MUL) >> 18).to_u64()
+        let old = recent[h]
+        recent[h] = u
+        users[m] = u
+        m = m + (if old != u { 1u64 } else { 0u64 })
+    }
+    m
+}
+
+/// Which users were seen in which cells, by partition, with most repeats left out: `recent` remembers
+/// the last one in each of 16,384 slots. An entry is `user << 32 | cell << 1 | bought`.
+pub struct Seen { lists: Vec<Vec<u64>>, recent: Vec<u64> }
+
+pub fn Seen.new() -> Seen {
+    let lists = Vec.new<Vec<u64>>()
+    for _ in 0..SPLITS { lists.push(Vec.new<u64>()) }
+    Seen { lists, recent: Vec.filled<u64>(16384, std.u64.MAX) }
+}
+
+/// `cell` is below 65,536.
+@inline(always) @overflow(wrap) pub fn note(mut s: Seen, user: u32, cell: u64, bought: bool) {
+    let x = (user.to_u64() << 32) | (cell << 1) | (if bought { 1u64 } else { 0u64 })
+    let h = ((hash32(user, MERGE_MUL) >> 18).to_u64() + cell) & 16383
+    let old = s.recent[h]
+    if old == x || old == (x | 1) { return }
+    s.recent[h] = x
+    s.lists[split_of(user)].push(x)
+}
+
+/// Distinct users and buyers in each cell, and in the last place over all cells.
+pub struct Distinct { users: Vec<u64>, buyers: Vec<u64> }
+
+/// Counts what workers noted, each partition with a hash table of its own.
+pub fn distinct(noted: Vec<Vec<Vec<u64>>>, cells: u64) -> Distinct needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let seed = table_seed()
+    let sums = std.tasks.par_map(workers(), { _w =>
+        let out = Distinct { users: Vec.filled<u64>(cells + 1, 0), buyers: Vec.filled<u64>(cells + 1, 0) }
+        let table = Vec.filled<u64>(1024, 0)
+        let p = claim(next)
+        while p < SPLITS {
+            let most: u64 = 0
+            for l in noted { most = most + l[p].len() }
+            // Every entry may add a user to its cell and to the total.
+            let size = table.len()
+            while size < most * (if cells > 1 { 4u64 } else { 2 }) { size = size * 2 }
+            if size > table.len() { table = Vec.filled<u64>(size, 0) } else { for i in 0..size { table[i] = 0 } }
+            for l in noted { for x in l[p] {
+                let cell = (x & 0xffffffff) >> 1
+                let (fresh, first_buy) = put_seen(mut table, x, seed)
+                if fresh { out.users[cell] = out.users[cell] + 1 }
+                if first_buy { out.buyers[cell] = out.buyers[cell] + 1 }
+                if cells > 1 && (fresh || first_buy) {
+                    let (f, b) = put_seen(mut table, (x >> 32 << 32) | (cells << 1) | (x & 1), seed)
+                    if f { out.users[cells] = out.users[cells] + 1 }
+                    if b { out.buyers[cells] = out.buyers[cells] + 1 }
+                }
+            } }
+            p = claim(next)
+        }
+        out
+    })
+    let out = Distinct { users: Vec.filled<u64>(cells + 1, 0), buyers: Vec.filled<u64>(cells + 1, 0) }
+    for x in sums { for i in 0..cells + 1 { out.users[i] = out.users[i] + x.users[i]; out.buyers[i] = out.buyers[i] + x.buyers[i] } }
+    if cells == 1 { out.users[1] = out.users[0]; out.buyers[1] = out.buyers[0] }
+    out
+}
+
+/// Adds an entry. Returns whether its user is new in its cell, and whether they are now a buyer there
+/// and weren't before. Bit 31 marks a slot as taken.
+@inline(always) @overflow(wrap) priv fn put_seen(mut table: [u64], x: u64, seed: u64) -> (bool, bool) {
+    let want = (x & 0xfffffffffffffffe) | 0x80000000
+    let h = mix_seeded(want, seed) >> (65 - bits_for(table.len()))
+    let e = table[h]
+    while e != 0 && (e & 0xfffffffffffffffe) != want { h = (h + 1) & (table.len() - 1); e = table[h] }
+    table[h] = e | want | (x & 1)
+    (e == 0, x & 1 == 1 && e & 1 == 0)
+}
+
+priv fn mark_users(mut bits: [u64], users: [u32]) {
+    for u in users { let i = (u >> 6).to_u64(); bits[i] = bits[i] | (1u64 << (u & 63).to_u64()) }
 }

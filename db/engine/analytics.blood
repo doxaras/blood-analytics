@@ -1,7 +1,8 @@
 namespace engine
 
-// The analyses. Each is a fold over one user's events at a time, run on all partitions in parallel
-// and added up afterwards. `within` is the user segment; see `matches`.
+// The analyses. Each is a fold over one user's events at a time. Workers claim partitions of users,
+// each with its own running totals, and the totals are added up at the end. `within` is the user
+// segment; see `matches`.
 
 /// What every analysis is restricted to. `from`..`to` picks the events analysed, `within` picks the
 /// users, judged on all their events up to `now`.
@@ -9,16 +10,43 @@ pub struct Scope { from: u64, to: u64, country: u64, within: Vec<Term>, now: u64
 
 pub fn Scope.all(now: u64) -> Scope { Scope { from: 0, to: std.u64.MAX, country: 256, within: Vec.new<Term>(), now } }
 
-/// The rows an analysis must read. A segment looks at a user's whole history, so with one, the time
-/// range can't narrow the scan. `kinds` may only be narrowed if the analysis ignores other events.
-priv fn scan_for(s: Scope, kinds: Vec<bool>) -> Scan {
-    if s.within.len() > 0 { return Scan { from: 0, to: s.now, kinds: Vec.filled<bool>(256, true), country: 256 } }
-    Scan { from: s.from, to: s.to, kinds: kinds.clone(), country: s.country }
+/// The rows and columns an analysis must read: events of `kinds` in the scope, by users in the segment.
+priv fn scan_for(t: Table, s: Scope, kinds: Vec<bool>, price: bool, dur: bool) -> Scan needs { std.tasks.Tasks } {
+    Scan { from: s.from, to: s.to, kinds: kinds.clone(), country: s.country, users: members(t, s), price, dur }
 }
 
-@inline(always) priv fn in_scope(s: Scope, e: (u64, u64, u64)) -> bool {
-    let t = ev_ts(e)
-    t >= s.from && t < s.to && (s.country > 255 || ev_country(e) == s.country)
+/// What a segment's condition depends on, in each user's whole history.
+priv fn condition_scan(s: Scope, kinds: Vec<bool>, price: bool) -> Scan {
+    Scan { from: 0, to: s.now, kinds: kinds.clone(), country: 256, users: everyone(), price, dur: false }
+}
+
+/// The users in the segment. Those without any event that the condition looks at are all alike, so
+/// only the others are read, and those who differ from them are listed.
+priv fn members(t: Table, s: Scope) -> UserSet needs { std.tasks.Tasks } {
+    if s.within.len() == 0 { return everyone() }
+    let flip = matches(s.within, [], [], s.now)
+    let spent = false
+    for i in 0..s.within.len() { if s.within[i] is Term.Spent { .. } { spent = true } }
+    let scan = condition_scan(s, kinds_used(s.within), spent)
+    let parts = shards(t, scan)
+    let next = std.sync.Atomic.new<u64>(0)
+    let lists = std.tasks.par_map(workers(), { _w =>
+        let g = Grouped.new()
+        let out = Vec.new<u32>()
+        let p = claim(next)
+        while p < SPLITS {
+            group(mut g, parts, p, scan)
+            for u in 0..g.users {
+                let a = g.starts[u].to_u64()
+                let b = g.starts[u + 1].to_u64()
+                let prices = if spent { g.price.view_of()[a..b] } else { g.price.view_of()[0..0] }
+                if matches(s.within, g.keys.view_of()[a..b], prices, s.now) != flip { out.push(g.ids[u]) }
+            }
+            p = claim(next)
+        }
+        out
+    })
+    user_set(t, lists, flip)
 }
 
 priv fn only(kinds: [u64]) -> Vec<bool> {
@@ -47,84 +75,232 @@ priv fn add_cells(a: Cell, b: Cell) -> Cell {
     }
 }
 
-priv fn bucket(e: (u64, u64, u64), by: Dimension) -> u64 {
-    match by {
-        Dimension.Total => 0,
-        Dimension.Time(p) => period_index(ev_ts(e), p),
-        Dimension.Weekday => (ev_ts(e) / DAY_MS + 3) % 7,
-        Dimension.Country => ev_country(e),
-        Dimension.Kind => ev_kind(e),
-    }
-}
-
-/// One user's part of a cell for one event. `new_user` and `new_buyer` make the distinct counts:
-/// they are set once per user and cell, so totals are counted afresh rather than summed from rows.
-priv fn of_event(e: (u64, u64, u64), new_user: bool, new_session: bool, new_buyer: bool) -> Cell {
-    let k = ev_kind(e)
-    Cell {
-        events: 1,
-        users: if new_user { 1u64 } else { 0u64 },
-        sessions: if new_session { 1u64 } else { 0u64 },
-        orders: if k == PURCHASE { 1u64 } else { 0u64 },
-        buyers: if new_buyer { 1u64 } else { 0u64 },
-        revenue: if k == PURCHASE { ev_price(e) } else { 0u64 },
-        refunds: if k == REFUND { ev_price(e) } else { 0u64 },
-        duration: ev_dur(e),
-    }
-}
-
-priv fn put_cell(mut m: Map<u64, Cell>, key: u64, c: Cell) {
-    m.insert(key, add_cells(m.lookup(key) ?? NO_CELL, c))
-}
+priv fn put_cell(mut m: Map<u64, Cell>, key: u64, c: Cell) { m.insert(key, add_cells(m.lookup(key) ?? NO_CELL, c)) }
 
 pub const SESSION_GAP_MS: u64 = 1800000
 
-/// The buckets that have events, in order, and the totals over all of them. Only kinds `k` with
-/// `kinds[k]` are counted, sessions included.
-pub fn report(t: Table, s: Scope, by: Dimension, kinds: Vec<bool>) -> (Vec<(u64, Cell)>, Cell) needs { std.tasks.Tasks } {
-    let parts = streams(t, scan_for(s, kinds))
-    let results = std.tasks.par_map_dynamic(stream_ids(), 1, { p =>
-        let part: [(u64, u64, u64)] = parts[p].view_of()
+/// Adds one event to one user's cell for its bucket. `users` and `buyers` become 1 however many
+/// events there are, which is what makes the counts distinct.
+@inline(always) @overflow(wrap) priv fn add_event_to(mut c: Cell, kind: u64, price: u64, dur: u64, starts: bool) {
+    c.events = c.events + 1
+    c.users = 1
+    c.duration = c.duration + dur
+    if starts { c.sessions = c.sessions + 1 }
+    if kind == PURCHASE { c.orders = c.orders + 1; c.buyers = 1; c.revenue = c.revenue + price }
+    if kind == REFUND { c.refunds = c.refunds + price }
+}
+
+/// The buckets that have events, in order, and the totals over all of them, with each user counted
+/// afresh. Only kinds `k` with `kinds[k]` are counted, sessions included. Cells have money or
+/// durations only if `price` or `dur` asks for them, and sessions if `visits` does.
+pub fn report(t: Table, s: Scope, by: Dimension, kinds: Vec<bool>, price: bool, dur: bool, visits: bool) -> (Vec<(u64, Cell)>, Cell) needs { std.tasks.Tasks } {
+    let scan = scan_for(t, s, kinds, price, dur)
+    let period = if by is Dimension.Time(p) { p } else { Period.Day }
+    let days = Calendar.new(period, data_start(t), s.now)
+    let timed = by is Dimension.Time(_)
+    // Cells are numbered from `base`. They fit an array unless hours or days span many years.
+    let base = if timed { period_index(data_start(t), period) } else { 0u64 }
+    let room = if timed { period_index(s.now, period) - base + 1 } else { match by { Dimension.Total => 1u64, Dimension.Weekday => 7, _ => 256 } }
+    let dense = room <= 65536
+    // Without sessions the order of a user's events doesn't matter, and one pass over the rows will do.
+    if !visits && dense { return report_unordered(t, scan, by, days, base, room) }
+    let parts = shards(t, scan)
+    let next = std.sync.Atomic.new<u64>(0)
+    let results = std.tasks.par_map(workers(), { _w =>
+        let g = Grouped.new()
+        let small = Vec.filled<Cell>(if dense { room } else { 0u64 }, NO_CELL)
+        // For dimensions other than time: one user's cells, and which of them are in use.
+        let mine = Vec.filled<Cell>(256, NO_CELL)
+        let used = Vec.new<u64>()
         let cells = Map.new<u64, Cell>()
         let total = NO_CELL
-        let i: u64 = 0
-        while i < part.len() {
-            let j = run_end(part, i)
-            let run = part[i..j]
-            if matches(s.within, run, s.now) {
-                // The buckets this user was seen in, and whether they bought there.
-                let seen = Map.new<u64, bool>()
-                let any = false
-                let bought = false
+        let p = claim(next)
+        while p < SPLITS {
+            group(mut g, parts, p, scan)
+            for u in 0..g.users {
+                let a = g.starts[u].to_u64()
+                let b = g.starts[u + 1].to_u64()
+                let keys = g.keys.view_of()[a..b]
+                let all = NO_CELL
+                let here = NO_CELL
+                let bucket: u64 = 0
                 let last: u64 = 0
-                for e in run { if in_scope(s, e) && kinds[ev_kind(e)] {
-                    let key = bucket(e, by)
-                    let new_session = !any || ev_ts(e) - last > SESSION_GAP_MS
-                    let buys = ev_kind(e) == PURCHASE
-                    let before = seen.lookup(key)
-                    let new_buyer = buys && !(before ?? false)
-                    put_cell(mut cells, key, of_event(e, before is .None, new_session, new_buyer))
-                    total = add_cells(total, of_event(e, !any, new_session, buys && !bought))
-                    seen.insert(key, buys || (before ?? false))
-                    any = true
-                    bought = bought || buys
-                    last = ev_ts(e)
-                } }
+                for i in 0..keys.len() {
+                    let k = keys[i]
+                    let kind = key_kind(k)
+                    let at = key_ts(k)
+                    let starts = all.events == 0 || at - last > SESSION_GAP_MS
+                    last = at
+                    let pay = if price { g.price[a + i].to_u64() } else { 0u64 }
+                    let took = if dur { g.dur[a + i].to_u64() } else { 0u64 }
+                    add_event_to(mut all, kind, pay, took, starts)
+                    if timed {
+                        // Time only moves forward, so a bucket is finished when the next one starts.
+                        let j = days.index(at)
+                        if j != bucket && here.events > 0 {
+                            if dense { small[bucket - base] = add_cells(small[bucket - base], here) } else { put_cell(mut cells, bucket, here) }
+                            here = NO_CELL
+                        }
+                        bucket = j
+                        add_event_to(mut here, kind, pay, took, starts)
+                    } else if by != Dimension.Total {
+                        let j = match by { Dimension.Weekday => (at / DAY_MS + 3) % 7, Dimension.Country => key_country(k), _ => kind }
+                        if mine[j].events == 0 { used.push(j) }
+                        add_event_to(mut mine[j], kind, pay, took, starts)
+                    }
+                }
+                if here.events > 0 { if dense { small[bucket - base] = add_cells(small[bucket - base], here) } else { put_cell(mut cells, bucket, here) } }
+                for j in used { small[j] = add_cells(small[j], mine[j]); mine[j] = NO_CELL }
+                used.clear()
+                total = add_cells(total, all)
             }
-            i = j
+            p = claim(next)
         }
+        for j in 0..small.len() { if small[j].events > 0 { put_cell(mut cells, base + j, small[j]) } }
         (cells, total)
     })
     let cells = Map.new<u64, Cell>()
     let total = NO_CELL
-    for p in 0..results.len() {
-        total = add_cells(total, results[p].1)
-        for key in results[p].0.keys_view() { put_cell(mut cells, key, results[p].0.lookup(key) ?? NO_CELL) }
+    for w in 0..results.len() {
+        total = add_cells(total, results[w].1)
+        for key in results[w].0.keys_view() { put_cell(mut cells, key, results[w].0.lookup(key) ?? NO_CELL) }
     }
+    if by == Dimension.Total && total.events > 0 { put_cell(mut cells, 0, total) }
     let keys = cells.keys_view().to_vec()
     keys.sort()
     let rows = Vec.new<(u64, Cell)>()
     for k in keys { rows.push((k, cells.lookup(k) ?? NO_CELL)) }
+    (rows, total)
+}
+
+/// A whole block that belongs to one cell. Its timestamps and countries needn't be decoded.
+priv fn one_cell(t: Table, b: u64, scan: Scan, mut r: Rows, mut users: [u64], mut buyers: [u64]) -> Cell {
+    let n = block_rows(t, b)
+    let c = NO_CELL
+    c.events = n
+    let k: u64 = 0
+    while k * CHUNK < n {
+        let m = std.num.min(CHUNK, n - k * CHUNK)
+        chunk8(t, b, KIND, k, mut r.k)
+        chunk32(t, b, USER, k, mut r.a)
+        mark_users(mut users, r.a.view_of()[0..m])
+        for i in 0..m { if r.k[i].to_u64() == PURCHASE { let u = r.a[i]; let j = (u >> 6).to_u64(); buyers[j] = buyers[j] | (1u64 << (u & 63).to_u64()) } }
+        let kinds = r.k.view_of()[0..m]
+        if scan.price {
+            chunk32(t, b, PRICE, k, mut r.a)
+            let paid = sum_where(kinds, r.a.view_of()[0..m], PURCHASE.to_u8())
+            c.orders = c.orders + paid.count
+            c.revenue = c.revenue + paid.sum
+            c.refunds = c.refunds + sum_where(kinds, r.a.view_of()[0..m], REFUND.to_u8()).sum
+        } else { for x in kinds { if x.to_u64() == PURCHASE { c.orders = c.orders + 1 } } }
+        if scan.dur { chunk32(t, b, DUR, k, mut r.a); c.duration = c.duration + sum_all(r.a.view_of()[0..m]) }
+        k = k + 1
+    }
+    c
+}
+
+/// The same for cells numbered from `base` to `base + room`, in one pass over the rows in any order.
+/// With small user numbers, a cell's users are the bits set in its bitmap, and the total's those of all
+/// of them together. Otherwise they are noted down and counted afterwards.
+priv fn report_unordered(t: Table, scan: Scan, by: Dimension, days: Calendar, base: u64, room: u64) -> (Vec<(u64, Cell)>, Cell) needs { std.tasks.Tasks } {
+    let nb = blocks(t)
+    let small = bitmap_fits(t, room)
+    let words = if small { user_bound(t) / 64 + 1 } else { 0u64 }
+    let every_kind = all_of(scan.kinds)
+    let timed = by is Dimension.Time(_)
+    let next = std.sync.Atomic.new<u64>(0)
+    let results = std.tasks.par_map(workers(), { _w =>
+        let r = new_rows()
+        let cells = Vec.filled<Cell>(room, NO_CELL)
+        let users = Vec.filled<u64>(room * words, 0)
+        let buyers = Vec.filled<u64>(room * words, 0)
+        let seen = Seen.new()
+        let b = claim(next)
+        while b < nb {
+            if zone(t, b, 1) >= scan.from && zone(t, b, 0) < scan.to {
+                // Most blocks lie within one period.
+                let same = by == Dimension.Total || timed && days.index(zone(t, b, 0)) == days.index(zone(t, b, 1))
+                let first = if timed { days.index(zone(t, b, 0)) - base } else { 0u64 }
+                if small && same && whole(t, b, scan, every_kind) {
+                    let at = first * words
+                    cells[first] = add_cells(cells[first], one_cell(t, b, scan, mut r, mut users.items.slice_mut(at, at + words), mut buyers.items.slice_mut(at, at + words)))
+                    b = claim(next)
+                    continue
+                }
+                let n = read_matching(t, b, scan, every_kind, mut r)
+                for i in 0..n {
+                    let k = r.keys[i]
+                    let kind = key_kind(k)
+                    let c = if same { first } else {
+                        match by {
+                            Dimension.Weekday => (key_ts(k) / DAY_MS + 3) % 7,
+                            Dimension.Country => key_country(k),
+                            Dimension.Kind => kind,
+                            _ => days.index(key_ts(k)) - base,
+                        }
+                    }
+                    add_event_to(mut cells[c], kind, if scan.price { r.price[i].to_u64() } else { 0u64 }, if scan.dur { r.dur[i].to_u64() } else { 0u64 }, false)
+                    if !small { note(mut seen, r.users[i], c, kind == PURCHASE); continue }
+                    let u = r.users[i].to_u64()
+                    let at = c * words + (u >> 6)
+                    let bit = 1u64 << (u & 63)
+                    users[at] = users[at] | bit
+                    if kind == PURCHASE { buyers[at] = buyers[at] | bit }
+                }
+            }
+            b = claim(next)
+        }
+        (cells, users, buyers, seen.lists)
+    })
+    if !small { return count_noted(move results, base, room) }
+    let rows = Vec.new<(u64, Cell)>()
+    let total = NO_CELL
+    let all = Vec.filled<u64>(words, 0)
+    let paid = Vec.filled<u64>(words, 0)
+    for c in 0..room {
+        let sum = NO_CELL
+        for w in 0..results.len() { sum = add_cells(sum, results[w].0[c]) }
+        if sum.events == 0 { continue }
+        sum.users = 0
+        sum.buyers = 0
+        for i in 0..words {
+            let u: u64 = 0
+            let p: u64 = 0
+            for w in 0..results.len() { u = u | results[w].1[c * words + i]; p = p | results[w].2[c * words + i] }
+            sum.users = sum.users + std.u64.popcount(u)
+            sum.buyers = sum.buyers + std.u64.popcount(p)
+            all[i] = all[i] | u
+            paid[i] = paid[i] | p
+        }
+        total = add_cells(total, sum)
+        rows.push((base + c, sum))
+    }
+    total.users = 0
+    total.buyers = 0
+    for i in 0..words { total.users = total.users + std.u64.popcount(all[i]); total.buyers = total.buyers + std.u64.popcount(paid[i]) }
+    (rows, total)
+}
+
+priv fn count_noted(move results: Vec<(Vec<Cell>, Vec<u64>, Vec<u64>, Vec<Vec<u64>>)>, base: u64, room: u64) -> (Vec<(u64, Cell)>, Cell) needs { std.tasks.Tasks } {
+    let cells = Vec.filled<Cell>(room, NO_CELL)
+    let noted = Vec.new<Vec<Vec<u64>>>()
+    for (part, _, _, lists) in move results {
+        for c in 0..room { cells[c] = add_cells(cells[c], part[c]) }
+        noted.push(move lists)
+    }
+    let d = distinct(noted, room)
+    let rows = Vec.new<(u64, Cell)>()
+    let total = NO_CELL
+    for c in 0..room {
+        let x = cells[c]
+        if x.events == 0 { continue }
+        x.users = d.users[c]
+        x.buyers = d.buyers[c]
+        total = add_cells(total, x)
+        rows.push((base + c, x))
+    }
+    total.users = d.users[room]
+    total.buyers = d.buyers[room]
     (rows, total)
 }
 
@@ -135,49 +311,52 @@ const NOT_YET: u64 = 18446744073709551615
 /// How many users reached each step, in order, within `window` ms of their first step, and for
 /// those who finished, the median ms it took (their first time through).
 pub fn funnel(t: Table, s: Scope, steps: Vec<u64>, window: u64) -> (Vec<u64>, Option<u64>) needs { std.tasks.Tasks } {
-    let parts = streams(t, scan_for(s, only(steps)))
+    let scan = scan_for(t, s, only(steps), false, false)
+    let parts = shards(t, scan)
     let n = steps.len()
-    let results = std.tasks.par_map_dynamic(stream_ids(), 1, { p =>
-        let part: [(u64, u64, u64)] = parts[p].view_of()
+    let next = std.sync.Atomic.new<u64>(0)
+    let results = std.tasks.par_map(workers(), { _w =>
+        let g = Grouped.new()
         let reached = Vec.filled<u64>(n, 0)
         let times = Vec.new<u64>()
         // `start[l]` is the latest first step from which step `l` has been reached in time.
         let start = Vec.filled<u64>(n, NOT_YET)
-        let i: u64 = 0
-        while i < part.len() {
-            let j = run_end(part, i)
-            let run = part[i..j]
-            if matches(s.within, run, s.now) {
+        let p = claim(next)
+        while p < SPLITS {
+            group(mut g, parts, p, scan)
+            for u in 0..g.users {
+                let a = g.starts[u].to_u64()
+                let b = g.starts[u + 1].to_u64()
+                let keys = g.keys.view_of()[a..b]
                 for l in 0..n { start[l] = NOT_YET }
                 let done = false
-                for e in run { if in_scope(s, e) {
-                    let at = ev_ts(e)
+                for k in keys {
+                    let at = key_ts(k)
+                    let kind = key_kind(k)
                     // Last step first, so that one event can't take two steps.
                     let l = n
                     while l > 0 {
                         l = l - 1
-                        if steps[l] != ev_kind(e) { continue }
+                        if steps[l] != kind { continue }
                         if l == 0 { start[0] = at } else if start[l - 1] != NOT_YET && at - start[l - 1] <= window {
                             start[l] = start[l - 1]
                         } else { continue }
                         if l == n - 1 && !done { done = true; times.push(at - start[l]) }
                     }
-                } }
+                }
                 for l in 0..n { if start[l] != NOT_YET { reached[l] = reached[l] + 1 } }
             }
-            i = j
+            p = claim(next)
         }
         (reached, times)
     })
     let reached = Vec.filled<u64>(n, 0)
-    let times = Vec.new<u64>()
-    for p in 0..results.len() {
-        for l in 0..n { reached[l] = reached[l] + results[p].0[l] }
-        for x in results[p].1 { times.push(x) }
+    let times = Vec.new<Vec<u64>>()
+    for (r, v) in move results {
+        for l in 0..n { reached[l] = reached[l] + r[l] }
+        times.push(move v)
     }
-    times.sort()
-    let median: Option<u64> = if times.len() == 0 { .None } else { .Some(times[times.len() / 2]) }
-    (reached, median)
+    (reached, median(times))
 }
 
 // ---- Retention ----
@@ -190,157 +369,197 @@ pub struct Cohort { period: u64, size: u64, back: Vec<u64> }
 /// first event is in the scope's time range; returns are counted wherever they are.
 pub fn retention(t: Table, s: Scope, by: Period, periods: u64, first: u64, again: u64) -> Vec<Cohort> needs { std.tasks.Tasks } {
     let kinds = if first > 255 || again > 255 { any_kind() } else { only([first, again]) }
-    let scan = if s.within.len() > 0 { Scan { from: 0, to: s.now, kinds: any_kind(), country: 256 } } else { Scan { from: 0, to: s.now, kinds, country: s.country } }
-    let parts = streams(t, scan)
-    let results = std.tasks.par_map_dynamic(stream_ids(), 1, { p =>
-        let part: [(u64, u64, u64)] = parts[p].view_of()
-        // Key: cohort * 64 + periods later, with 0 for the cohort's size.
-        let counts = Map.new<u64, u64>()
-        let i: u64 = 0
-        while i < part.len() {
-            let j = run_end(part, i)
-            let run = part[i..j]
-            if matches(s.within, run, s.now) {
-                let began: u64 = NOT_YET
+    let wide = Scope { from: 0, to: s.now, country: s.country, within: s.within.clone(), now: s.now }
+    let scan = scan_for(t, wide, kinds, false, false)
+    let parts = shards_thinned(t, scan, .Some(Thin { days: Calendar.new(by, data_start(t), s.now), first, again }))
+    let days = Calendar.new(by, data_start(t), s.now)
+    let base = period_index(data_start(t), by)
+    let cohorts = period_index(s.now, by) - base + 1
+    let wide_row = periods + 1
+    let next = std.sync.Atomic.new<u64>(0)
+    let results = std.tasks.par_map(workers(), { _w =>
+        let g = Grouped.new()
+        // A row per cohort: its size, then how many came back after 1, 2, ... periods.
+        let counts = Vec.filled<u32>(cohorts * wide_row, 0)
+        let p = claim(next)
+        while p < SPLITS {
+            group(mut g, parts, p, scan)
+            for u in 0..g.users {
+                let a = g.starts[u].to_u64()
+                let b = g.starts[u + 1].to_u64()
+                let keys = g.keys.view_of()[a..b]
+                let began = NOT_YET
                 let cohort: u64 = 0
                 let mask: u64 = 0
-                for e in run { if s.country > 255 || ev_country(e) == s.country {
-                    let k = ev_kind(e)
+                for k in keys {
+                    let kind = key_kind(k)
                     if began == NOT_YET {
-                        if first > 255 || k == first {
-                            began = ev_ts(e)
+                        if first > 255 || kind == first {
+                            began = key_ts(k)
                             if began < s.from || began >= s.to { break }
-                            cohort = period_index(began, by)
+                            cohort = days.index(began)
                         }
-                    } else if again > 255 || k == again {
-                        let later = period_index(ev_ts(e), by) - cohort
-                        if later >= 1 && later <= periods { mask = mask | (1u64 << later) }
+                    } else if again > 255 || kind == again {
+                        let later = days.index(key_ts(k)) - cohort
+                        if later <= periods { mask = mask | (1u64 << later) }
                     }
-                } }
+                }
                 if began != NOT_YET && began >= s.from && began < s.to {
-                    let size = cohort * 64
-                    counts.insert(size, (counts.lookup(size) ?? 0) + 1)
-                    for l in 1..=periods { if (mask >> l) & 1 == 1 { counts.insert(size + l, (counts.lookup(size + l) ?? 0) + 1) } }
+                    let row = (cohort - base) * wide_row
+                    counts[row] = counts[row] + 1
+                    mask = mask >> 1
+                    while mask != 0 {
+                        let l = std.u64.trailing_zeros(mask)
+                        counts[row + 1 + l] = counts[row + 1 + l] + 1
+                        mask = mask & (mask - 1)
+                    }
                 }
             }
-            i = j
+            p = claim(next)
         }
         counts
     })
-    let counts = Map.new<u64, u64>()
-    for p in 0..results.len() { for key in results[p].keys_view() { counts.insert(key, (counts.lookup(key) ?? 0) + (results[p].lookup(key) ?? 0)) } }
-    let keys = counts.keys_view().to_vec()
-    keys.sort()
     let out = Vec.new<Cohort>()
-    for key in keys { if key % 64 == 0 {
-        let back = Vec.new<u64>()
-        for l in 1..=periods { back.push(counts.lookup(key + l) ?? 0) }
-        out.push(Cohort { period: key / 64, size: counts.lookup(key) ?? 0, back })
-    } }
+    for c in 0..cohorts {
+        let sums = Vec.filled<u64>(wide_row, 0)
+        for r in results { for l in 0..wide_row { sums[l] = sums[l] + r[c * wide_row + l].to_u64() } }
+        if sums[0] > 0 { out.push(Cohort { period: base + c, size: sums[0], back: sums.slice(1, wide_row) }) }
+    }
     out
 }
 
 // ---- Sessions and paths ----
 
-/// Where a session ended, as a "next event" in the transition table.
-pub const EXIT: u64 = 256
-const NEXT: u64 = 257
-
 pub struct Sessions {
     sessions: u64, users: u64, events: u64, length: u64, bounces: u64, converted: u64,
-    /// Lengths in ms, sorted.
-    lengths: Vec<u64>,
-    /// Sessions starting with each kind, and `from * 257 + to` counts of one event following another.
+    /// The median length in ms.
+    median: u64,
+    /// Sessions starting with each kind.
     entries: Vec<u64>,
-    steps: Vec<u64>,
 }
 
 priv fn no_sessions() -> Sessions {
-    Sessions {
-        sessions: 0, users: 0, events: 0, length: 0, bounces: 0, converted: 0, lengths: Vec.new<u64>(),
-        entries: Vec.filled<u64>(256, 0), steps: Vec.filled<u64>(256 * NEXT, 0),
-    }
+    Sessions { sessions: 0, users: 0, events: 0, length: 0, bounces: 0, converted: 0, median: 0, entries: Vec.filled<u64>(256, 0) }
 }
 
 /// A user's session is a run of events with no pause longer than `gap` ms.
 pub fn sessions(t: Table, s: Scope, gap: u64) -> Sessions needs { std.tasks.Tasks } {
-    let parts = streams(t, scan_for(s, any_kind()))
-    let results = std.tasks.par_map_dynamic(stream_ids(), 1, { p =>
-        let part: [(u64, u64, u64)] = parts[p].view_of()
+    let scan = scan_for(t, s, any_kind(), false, false)
+    let parts = shards(t, scan)
+    let next = std.sync.Atomic.new<u64>(0)
+    let results = std.tasks.par_map(workers(), { _w =>
+        let g = Grouped.new()
         let out = no_sessions()
-        let i: u64 = 0
-        while i < part.len() {
-            let j = run_end(part, i)
-            let run = part[i..j]
-            if matches(s.within, run, s.now) {
-                let open = false
-                let any = false
+        let lengths = Vec.new<u64>()
+        let p = claim(next)
+        while p < SPLITS {
+            group(mut g, parts, p, scan)
+            for u in 0..g.users {
+                let a = g.starts[u].to_u64()
+                let b = g.starts[u + 1].to_u64()
+                let keys = g.keys.view_of()[a..b]
                 let began: u64 = 0
                 let last: u64 = 0
-                let kind: u64 = 0
                 let size: u64 = 0
                 let bought = false
-                for e in run { if in_scope(s, e) {
-                    let at = ev_ts(e)
-                    let k = ev_kind(e)
-                    if open && at - last > gap {
-                        close_session(mut out, last - began, kind, size, bought)
-                        open = false
+                for k in keys {
+                    let at = key_ts(k)
+                    let kind = key_kind(k)
+                    if size == 0 || at - last > gap {
+                        if size > 0 { lengths.push(last - began); close_session(mut out, last - began, size, bought) } else { out.users = out.users + 1 }
+                        began = at; size = 0; bought = false
+                        out.entries[kind] = out.entries[kind] + 1
                     }
-                    if !open {
-                        open = true; any = true; began = at; size = 0; bought = false
-                        out.entries[k] = out.entries[k] + 1
-                    } else { out.steps[kind * NEXT + k] = out.steps[kind * NEXT + k] + 1 }
-                    last = at; kind = k; size = size + 1; bought = bought || k == PURCHASE
-                } }
-                if open { close_session(mut out, last - began, kind, size, bought) }
-                if any { out.users = out.users + 1 }
+                    last = at; size = size + 1; bought = bought || kind == PURCHASE
+                }
+                if size > 0 { lengths.push(last - began); close_session(mut out, last - began, size, bought) }
             }
-            i = j
+            p = claim(next)
         }
-        out
+        (out, lengths)
     })
     let out = no_sessions()
-    for p in 0..results.len() {
-        out.sessions = out.sessions + results[p].sessions
-        out.users = out.users + results[p].users
-        out.events = out.events + results[p].events
-        out.length = out.length + results[p].length
-        out.bounces = out.bounces + results[p].bounces
-        out.converted = out.converted + results[p].converted
-        for x in results[p].lengths { out.lengths.push(x) }
-        for k in 0..256u64 { out.entries[k] = out.entries[k] + results[p].entries[k] }
-        for k in 0..256 * NEXT { out.steps[k] = out.steps[k] + results[p].steps[k] }
+    let lengths = Vec.new<Vec<u64>>()
+    for (r, v) in move results {
+        out.sessions = out.sessions + r.sessions
+        out.users = out.users + r.users
+        out.events = out.events + r.events
+        out.length = out.length + r.length
+        out.bounces = out.bounces + r.bounces
+        out.converted = out.converted + r.converted
+        for k in 0..256u64 { out.entries[k] = out.entries[k] + r.entries[k] }
+        lengths.push(move v)
     }
-    out.lengths.sort()
+    out.median = median(lengths) ?? 0
     out
 }
 
-priv fn close_session(mut out: Sessions, length: u64, last_kind: u64, size: u64, bought: bool) {
+@inline(always) priv fn close_session(mut out: Sessions, length: u64, size: u64, bought: bool) {
     out.sessions = out.sessions + 1
     out.events = out.events + size
     out.length = out.length + length
-    out.lengths.push(length)
     if size == 1 { out.bounces = out.bounces + 1 }
     if bought { out.converted = out.converted + 1 }
-    out.steps[last_kind * NEXT + EXIT] = out.steps[last_kind * NEXT + EXIT] + 1
+}
+
+/// Where a session ended, as a "next event" in the transition table.
+pub const EXIT: u64 = 256
+pub const NEXT: u64 = 257
+
+/// How often one kind followed another within a session, at `from * NEXT + to`.
+pub fn transitions(t: Table, s: Scope, gap: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let scan = scan_for(t, s, any_kind(), false, false)
+    let parts = shards(t, scan)
+    let next = std.sync.Atomic.new<u64>(0)
+    let results = std.tasks.par_map(workers(), { _w =>
+        let g = Grouped.new()
+        let steps = Vec.filled<u64>(256 * NEXT, 0)
+        let p = claim(next)
+        while p < SPLITS {
+            group(mut g, parts, p, scan)
+            for u in 0..g.users {
+                let a = g.starts[u].to_u64()
+                let b = g.starts[u + 1].to_u64()
+                let keys = g.keys.view_of()[a..b]
+                let any = false
+                let last: u64 = 0
+                let from: u64 = 0
+                for k in keys {
+                    let kind = key_kind(k)
+                    if any {
+                        let to = if key_ts(k) - last > gap { EXIT } else { kind }
+                        steps[from * NEXT + to] = steps[from * NEXT + to] + 1
+                    }
+                    any = true; last = key_ts(k); from = kind
+                }
+                if any { steps[from * NEXT + EXIT] = steps[from * NEXT + EXIT] + 1 }
+            }
+            p = claim(next)
+        }
+        steps
+    })
+    let steps = Vec.filled<u64>(256 * NEXT, 0)
+    for r in results { for i in 0..steps.len() { steps[i] = steps[i] + r[i] } }
+    steps
 }
 
 // ---- RFM ----
 
 /// `(recency, frequency, monetary)` scores from 1 to 5 and a name for the group they put a user in.
-pub fn rfm_name(r: u64, f: u64, m: u64) -> str {
-    if r >= 4 && f >= 4 && m >= 4 { return "champions" }
-    if r >= 3 && f >= 4 { return "loyal" }
-    if r >= 4 && f <= 2 { return "new" }
-    if r <= 2 && f >= 3 { return "at_risk" }
-    if r <= 2 { return "lost" }
-    "steady"
-}
+pub fn rfm_name(r: u64, f: u64, m: u64) -> str { GROUPS[rfm_group(r, f, m)].clone() }
 
 const GROUPS: [str; 6] = ["champions", "loyal", "new", "steady", "at_risk", "lost"]
 
-pub struct RfmGroup { name: str, users: u64, orders: u64, revenue: u64, recency_days: u64 }
+priv fn rfm_group(r: u64, f: u64, m: u64) -> u64 {
+    if r >= 4 && f >= 4 && m >= 4 { return 0 }
+    if r >= 3 && f >= 4 { return 1 }
+    if r >= 4 && f <= 2 { return 2 }
+    if r <= 2 && f >= 3 { return 4 }
+    if r <= 2 { return 5 }
+    3
+}
+
+@derive(Copy) pub struct RfmGroup { users: u64, orders: u64, revenue: u64, recency_days: u64 }
 
 /// The first index in sorted `d` with `d[i] >= x`.
 priv fn below(d: [u64], x: u64) -> u64 {
@@ -353,55 +572,93 @@ priv fn below(d: [u64], x: u64) -> u64 {
     a
 }
 
+priv fn below_all(lists: Vec<Vec<u64>>, x: u64) -> u64 { let n: u64 = 0; for l in lists { n = n + below(l, x) }; n }
+
+/// A worker's buyers, as (days since the last purchase, purchases, money), and the money sorted.
+priv struct Buyers { all: Vec<(u64, u64, u64)>, cash: Vec<u64> }
+
 /// Scores every user who bought in the scope from 1 to 5. Frequency is the number of purchases, up
 /// to 5: most buyers have bought once, and ranking them against each other says nothing. Recency
 /// (counted back from the end of the range) and money are ranked against the other buyers. Equal
 /// recency takes the best score of the tie, so the latest buyers are always recent; equal money
-/// takes the middle.
-pub fn rfm(t: Table, s: Scope) -> Vec<RfmGroup> needs { std.tasks.Tasks } {
-    let parts = streams(t, scan_for(s, only([PURCHASE])))
+/// takes the middle. Returns the groups in the order of `GROUPS`, with their names.
+pub fn rfm(t: Table, s: Scope) -> Vec<(str, RfmGroup)> needs { std.tasks.Tasks } {
+    let scan = scan_for(t, s, only([PURCHASE]), true, false)
+    let parts = shards(t, scan)
     let end = std.num.min(s.to, s.now)
-    let results = std.tasks.par_map_dynamic(stream_ids(), 1, { p =>
-        let part: [(u64, u64, u64)] = parts[p].view_of()
-        // (days since the last purchase, purchases, money) of each buyer.
-        let buyers = Vec.new<(u64, u64, u64)>()
-        let i: u64 = 0
-        while i < part.len() {
-            let j = run_end(part, i)
-            let run = part[i..j]
-            if matches(s.within, run, s.now) {
+    let next = std.sync.Atomic.new<u64>(0)
+    let results = std.tasks.par_map(workers(), { _w =>
+        let g = Grouped.new()
+        let out = Buyers { all: Vec.new<(u64, u64, u64)>(), cash: Vec.new<u64>() }
+        let p = claim(next)
+        while p < SPLITS {
+            group(mut g, parts, p, scan)
+            for u in 0..g.users {
+                let a = g.starts[u].to_u64()
+                let b = g.starts[u + 1].to_u64()
+                let keys = g.keys.view_of()[a..b]
+                let prices = g.price.view_of()[a..b]
                 let last: u64 = 0
                 let n: u64 = 0
                 let money: u64 = 0
-                for e in run { if ev_kind(e) == PURCHASE && in_scope(s, e) {
-                    last = ev_ts(e); n = n + 1; money = money + ev_price(e)
-                } }
-                if n > 0 { buyers.push(((end - last) / DAY_MS, n, money)) }
+                for i in 0..keys.len() {
+                    last = key_ts(keys[i]); n = n + 1; money = money + prices[i].to_u64()
+                }
+                if n > 0 { out.all.push(((end - last) / DAY_MS, n, money)); out.cash.push(money) }
             }
-            i = j
+            p = claim(next)
         }
-        buyers
+        out.cash.sort()
+        out
     })
-    let days = Vec.new<u64>()
-    let cash = Vec.new<u64>()
-    for p in 0..results.len() { for (d, _, m) in results[p] { days.push(d); cash.push(m) } }
-    days.sort(); cash.sort()
-    let n = days.len()
-    let out = Vec.new<RfmGroup>()
-    for g in 0..6u64 { out.push(RfmGroup { name: GROUPS[g].clone(), users: 0, orders: 0, revenue: 0, recency_days: 0 }) }
-    for p in 0..results.len() {
-        for (d, f, m) in results[p] {
-            // Buyers away at least as long as this one, itself included.
-            let staler = n - below(days, d)
-            let money = 1 + 5 * (below(cash, m) + below(cash, m + 1)) / (2 * n)
-            let name = rfm_name(1 + 5 * (staler - 1) / n, std.num.min(f, 5), money)
-            for g in 0..6u64 { if GROUPS[g] == name {
-                out[g].users = out[g].users + 1
-                out[g].orders = out[g].orders + f
-                out[g].revenue = out[g].revenue + m
-                out[g].recency_days = out[g].recency_days + d
-            } }
+    let n: u64 = 0
+    let longest: u64 = 0
+    for w in results { n = n + w.all.len(); for (d, _, _) in w.all { longest = std.num.max(longest, d) } }
+    let out = Vec.filled<RfmGroup>(6, RfmGroup { users: 0, orders: 0, revenue: 0, recency_days: 0 })
+    if n > 0 {
+        // Recency by day: how many were away at least that long, turned into a score.
+        let recency = Vec.filled<u64>(longest + 1, 0)
+        for w in results { for (d, _, _) in w.all { recency[d] = recency[d] + 1 } }
+        let staler: u64 = 0
+        for i in 0..recency.len() {
+            let d = longest - i
+            staler = staler + recency[d]
+            recency[d] = if staler == 0 { 1u64 } else { 1 + 5 * (staler - 1) / n }
         }
+        // Money: the least amount that earns each score from 2 to 5. The score only goes up with the
+        // amount, so search for it.
+        let lists = Vec.new<Vec<u64>>()
+        for w in results { lists.push(w.cash.clone()) }
+        let least = Vec.new<u64>()
+        for want in 2..=5u64 {
+            let a: u64 = 0
+            let b: u64 = 1u64 << 63
+            while a < b {
+                let m = a + (b - a) / 2
+                if 1 + 5 * (below_all(lists, m) + below_all(lists, m + 1)) / (2 * n) < want { a = m + 1 } else { b = m }
+            }
+            least.push(a)
+        }
+        for groups in std.tasks.par_map(results, { w => score(w.all, recency, least) }) {
+            for i in 0..6u64 {
+                let (x, y) = (out[i], groups[i])
+                out[i] = RfmGroup { users: x.users + y.users, orders: x.orders + y.orders, revenue: x.revenue + y.revenue, recency_days: x.recency_days + y.recency_days }
+            }
+        }
+    }
+    let named = Vec.new<(str, RfmGroup)>()
+    for i in 0..6u64 { named.push((GROUPS[i].clone(), out[i])) }
+    named
+}
+
+priv fn score(buyers: [(u64, u64, u64)], recency: [u64], least: [u64]) -> Vec<RfmGroup> {
+    let out = Vec.filled<RfmGroup>(6, RfmGroup { users: 0, orders: 0, revenue: 0, recency_days: 0 })
+    for (d, f, m) in buyers {
+        let money: u64 = 1
+        for x in least { if m >= x { money = money + 1 } }
+        let i = rfm_group(recency[d], std.num.min(f, 5), money)
+        let x = out[i]
+        out[i] = RfmGroup { users: x.users + 1, orders: x.orders + f, revenue: x.revenue + m, recency_days: x.recency_days + d }
     }
     out
 }
@@ -410,30 +667,46 @@ pub fn rfm(t: Table, s: Scope) -> Vec<RfmGroup> needs { std.tasks.Tasks } {
 
 /// `(matching users, all users, revenue from the matching ones)`, over users with events in scope.
 pub fn segment(t: Table, s: Scope) -> (u64, u64, u64) needs { std.tasks.Tasks } {
-    let parts = streams(t, Scan { from: 0, to: s.now, kinds: any_kind(), country: 256 })
-    let results = std.tasks.par_map_dynamic(stream_ids(), 1, { p =>
-        let part: [(u64, u64, u64)] = parts[p].view_of()
+    let any = Scan { from: s.from, to: s.to, kinds: any_kind(), country: s.country, users: everyone(), price: false, dur: false }
+    let all = count_users(t, any)
+    if s.from > 0 || s.to < s.now || s.country <= 255 {
+        let (_, sum) = report(t, s, Dimension.Total, any_kind(), true, false, false)
+        return (sum.users, all, sum.revenue)
+    }
+    // Over all of the data, one look at the users the condition is about answers the rest.
+    let flip = matches(s.within, [], [], s.now)
+    let kinds = kinds_used(s.within)
+    kinds[PURCHASE] = true
+    let scan = condition_scan(s, kinds, true)
+    let parts = shards(t, scan)
+    let next = std.sync.Atomic.new<u64>(0)
+    let results = std.tasks.par_map(workers(), { _w =>
+        let g = Grouped.new()
         let hit: u64 = 0
-        let all: u64 = 0
+        let seen: u64 = 0
         let revenue: u64 = 0
-        let i: u64 = 0
-        while i < part.len() {
-            let j = run_end(part, i)
-            let run = part[i..j]
-            let any = false
-            let money: u64 = 0
-            for e in run { if in_scope(s, e) { any = true; if ev_kind(e) == PURCHASE { money = money + ev_price(e) } } }
-            if any {
-                all = all + 1
-                if matches(s.within, run, s.now) { hit = hit + 1; revenue = revenue + money }
+        let p = claim(next)
+        while p < SPLITS {
+            group(mut g, parts, p, scan)
+            seen = seen + g.users
+            for u in 0..g.users {
+                let a = g.starts[u].to_u64()
+                let b = g.starts[u + 1].to_u64()
+                let keys = g.keys.view_of()[a..b]
+                let prices = g.price.view_of()[a..b]
+                if matches(s.within, keys, prices, s.now) {
+                    hit = hit + 1
+                    for i in 0..keys.len() { if key_kind(keys[i]) == PURCHASE { revenue = revenue + prices[i].to_u64() } }
+                }
             }
-            i = j
+            p = claim(next)
         }
-        (hit, all, revenue)
+        (hit, seen, revenue)
     })
     let hit: u64 = 0
-    let all: u64 = 0
+    let seen: u64 = 0
     let revenue: u64 = 0
-    for (h, a, r) in results { hit = hit + h; all = all + a; revenue = revenue + r }
+    for (h, n, r) in results { hit = hit + h; seen = seen + n; revenue = revenue + r }
+    if flip { hit = hit + all - seen }
     (hit, all, revenue)
 }

@@ -78,6 +78,25 @@ pub fn period_index(ts: u64, p: Period) -> u64 {
     }
 }
 
+/// Turns many timestamps into period numbers quickly: months are looked up by day.
+pub struct Calendar { by: Period, day0: u64, months: Vec<u32> }
+
+pub fn Calendar.new(by: Period, from: u64, to: u64) -> Calendar {
+    let c = Calendar { by, day0: from / DAY_MS, months: Vec.new<u32>() }
+    if by == Period.Month { for d in from / DAY_MS..to / DAY_MS + 1 { c.months.push(period_index(d * DAY_MS, by).to_u32()) } }
+    c
+}
+
+/// `ts` must be in the range the calendar was made for.
+@inline(always) pub fn Calendar.index(c: Calendar, ts: u64) -> u64 {
+    match c.by {
+        Period.Hour => ts / HOUR_MS,
+        Period.Day => ts / DAY_MS,
+        Period.Week => (ts / DAY_MS + 3) / 7,
+        Period.Month => c.months[ts / DAY_MS - c.day0].to_u64(),
+    }
+}
+
 pub fn period_label(i: u64, p: Period) -> str {
     match p {
         Period.Hour => "${date_text(i / 24)} ${two(i % 24)}:00",
@@ -111,38 +130,39 @@ pub fn percent_text(num: u64, den: u64) -> str { ratio_text(num * 100, den) }
     Or,
 }
 
-/// Whether one user's events, all of them and in time order, match. `now` ends every lookback. An
-/// empty segment matches everyone.
-pub fn matches(ops: [Term], run: [(u64, u64, u64)], now: u64) -> bool {
+/// The kinds of event a segment looks at.
+pub fn kinds_used(ops: [Term]) -> Vec<bool> {
+    let v = Vec.filled<bool>(256, false)
+    for i in 0..ops.len() { match ops[i] { Term.Did { kind, .. } => { v[kind] = true }, Term.Spent { .. } => { v[PURCHASE] = true }, _ => () } }
+    v
+}
+
+/// Whether one user's events match, given at least those of the kinds the segment looks at. `now`
+/// ends every lookback. An empty segment matches everyone. The stack is the bits of `s`, last pushed
+/// lowest: the parser allows at most 64 terms, and only builds well-formed postfix.
+pub fn matches(ops: [Term], keys: [u64], price: [u32], now: u64) -> bool {
     if ops.len() == 0 { return true }
-    let stack = Vec.new<bool>()
+    let s: u64 = 0
     for i in 0..ops.len() {
         match ops[i] {
             Term.Did { kind, least, days } => {
-                let since = since_of(now, days)
+                let since = since_of(now, days) << 16
                 let n: u64 = 0
-                for e in run { if ev_kind(e) == kind && ev_ts(e) >= since { n = n + 1 } }
-                stack.push(n >= least)
+                for k in keys { if key_kind(k) == kind && k >= since { n = n + 1 } }
+                s = (s << 1) | (if n >= least { 1u64 } else { 0u64 })
             }
             Term.Spent { least, days } => {
-                let since = since_of(now, days)
+                let since = since_of(now, days) << 16
                 let sum: u64 = 0
-                for e in run { if ev_kind(e) == PURCHASE && ev_ts(e) >= since { sum = sum + ev_price(e) } }
-                stack.push(sum >= least)
+                for j in 0..keys.len() { if key_kind(keys[j]) == PURCHASE && keys[j] >= since { sum = sum + price[j].to_u64() } }
+                s = (s << 1) | (if sum >= least { 1u64 } else { 0u64 })
             }
-            Term.Not => { let a = pop(mut stack); stack.push(!a) }
-            Term.And => { let a = pop(mut stack); let b = pop(mut stack); stack.push(a && b) }
-            Term.Or => { let a = pop(mut stack); let b = pop(mut stack); stack.push(a || b) }
+            Term.Not => { s = s ^ 1 }
+            Term.And => { s = (s >> 1) & ((s & 1) | (std.u64.MAX - 1)) }
+            Term.Or => { s = (s >> 1) | (s & 1) }
         }
     }
-    pop(mut stack)
+    s & 1 == 1
 }
 
 priv fn since_of(now: u64, days: u64) -> u64 { if days == 0 || days * DAY_MS > now { 0u64 } else { now - days * DAY_MS } }
-
-/// The parser only builds well-formed postfix, so the stack is never empty here.
-priv fn pop(mut s: Vec<bool>) -> bool {
-    let top = s[s.len() - 1]
-    s.truncate(s.len() - 1)
-    top
-}

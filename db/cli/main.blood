@@ -114,14 +114,19 @@ priv fn pack(dir: str, file: str) needs { std.os.Libc, std.sys.Fs } fails { std.
     db.seal()?
 }
 
+priv fn journeys(users: u64, days: u64, spread: bool) -> engine.Chunk {
+    let c = engine.gen_journeys(users, days, 7)
+    if spread { engine.spread_users(c) } else { c }
+}
+
 /// A new database of made-up user journeys, for trying the analytics.
-priv fn story(dir: str, users: u64, days: u64) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+priv fn story(dir: str, users: u64, days: u64, spread: bool) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
     if users < 1 || users > 2000000 || days < 1 || days > 365 { fail engine.DbError { what: "story takes 1 to 2000000 users and 1 to 365 days" } }
     let lock = engine.lock_dir(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let db = engine.Db.open(dir, std.u64.MAX)?
     if engine.Db.rows(db) > 0 { fail engine.DbError { what: "${dir} already has rows" } }
-    let rows = engine.gen_journeys(users, days, 7)
+    let rows = journeys(users, days, spread)
     let n = rows.kind.len()
     let at: u64 = 0
     while at < n {
@@ -135,8 +140,8 @@ priv fn story(dir: str, users: u64, days: u64) needs { std.os.Libc, std.sys.Fs }
 
 /// The same journeys as `story` as RowBinary on stdout, straight from the generator, for another
 /// database to load.
-priv fn story_rows(users: u64, days: u64) needs { std.os.Libc } fails { std.os.Errno } {
-    std.os.write_raw_all(1, engine.to_row_binary(engine.gen_journeys(users, days, 7)))?
+priv fn story_rows(users: u64, days: u64, spread: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.write_raw_all(1, engine.to_row_binary(journeys(users, days, spread)))?
 }
 
 /// Runs one analytics command over a database that no server has open. Rows still only in the log
@@ -171,14 +176,17 @@ priv fn bench(t: engine.Table, runs: u64, dir: str) needs { std.os.Libc, std.tas
 }
 
 priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.Overflow, std.sys.IoError, engine.DbError, engine.AnalyticsError } {
-    if a.len() == 4 && a[0] == "story" { story(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?)?; return }
-    if a.len() == 3 && a[0] == "story-rows" { story_rows(std.num.parse_u64(a[1])?, std.num.parse_u64(a[2])?)?; return }
+    // Made-up users are numbered from 0, or with "spread" all over the u32 range.
+    let spread = a.len() > 1 && a[a.len() - 1] == "spread"
+    let n = if spread { a.len() - 1 } else { a.len() }
+    if n == 4 && a[0] == "story" { story(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?, spread)?; return }
+    if n == 3 && a[0] == "story-rows" { story_rows(std.num.parse_u64(a[1])?, std.num.parse_u64(a[2])?, spread)?; return }
     if a.len() == 2 && a[0] == "verify" { verify(a[1])?; return }
     if a.len() == 5 && a[0] == "ingest" { ingest(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?)?; return }
     if a.len() == 3 && a[0] == "gen" { gen(a[1], std.num.parse_u64(a[2])?)?; return }
     if a.len() == 2 && a[0] == "rowbinary" { rowbinary(std.num.parse_u64(a[1])?)?; return }
     if a.len() == 3 && a[0] == "pack" { pack(a[1], a[2])?; return }
-    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE | story DIR USERS DAYS | story-rows USERS DAYS | analytics DIR COMMAND\n")?; return }
+    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE | story DIR USERS DAYS [spread] | story-rows USERS DAYS [spread] | analytics DIR COMMAND\n")?; return }
     if a[0] == "analytics" { analytics(a[1], a[2])?; return }
     let data = std.os.mmap_ro("${a[1]}/data.pak")?
     defer { let _ = try std.ReadMap.close(move data) }

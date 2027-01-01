@@ -19,7 +19,7 @@ Developed and tested on Apple Silicon macOS. Linux is untested.
 ## What it shows about Blood
 
 - **Parallel without locks.** Analytics decode blocks on every core, each worker scattering into its own lists, then
-  sort and fold user partitions independently (`db/engine/stream.blood`).
+  group and fold user partitions independently (`db/engine/stream.blood`).
 - **Effects in signatures.** `needs { std.tasks.Tasks }` or `needs { std.sys.Fs }` says what a function may touch.
   Query code can't quietly write a file.
 - **Failures in signatures.** `fails { AnalyticsError }` is checked: a bad command can't escape unhandled.
@@ -74,39 +74,55 @@ A condition is `did EVENT [>= N] [in Nd]` or `spent >= N [in Nd]`, combined with
 - The server refuses rows dated more than a day ahead of its clock, which would move "now" for every query.
 - There are no device or login identities to stitch together: a user is the number in the row.
 
-**Cost.** These read raw events; there are no rollups. Median of 3 runs on an Apple M4 Pro, 25.4M events from 2M users:
+**Cost.** These read raw events; there are no rollups, and no answers are kept between queries. 25.4M events from 2M
+users take 8 to 47 ms each on an Apple M4 Pro (table below) and up to about 400 MB of memory.
 
-| report by month | funnel, 3 steps | retention | sessions | rfm | segment |
-|---|---|---|---|---|---|
-| 0.56 s | 0.29 s | 0.52 s | 1.33 s | 0.14 s | 0.52 s |
-
-Memory grows with the rows an analysis reads, up to about 2 GB here (roughly 80 bytes a row).
+**How.** Blocks are stored in time order, so nothing has to be sorted: rows are scattered by user into 512 partitions,
+and each partition collects its users' events block by block, on all cores. Only users with late events need a sort.
+Reports without sessions skip that and count users with bitmaps or hash tables. A `where` condition is settled first,
+from the few kinds of event it mentions, and then only those users' rows are read.
 
 **Checked** against a second, deliberately naive implementation on journeys spanning several blocks (funnels by trying
-every possible start, distinct counts with sets) and against small cases worked out by hand.
+every possible start, distinct counts with sets, segments and retention by walking each user) and against small cases
+worked out by hand. 12,480 random queries on 96 awkward datasets (late rows, tied timestamps, extreme values) gave the
+same answers as the earlier, sorting version. 25 deliberate bugs were planted in the fast paths. The tests first
+missed five of the initial 17; with tests added for those, all 25 are caught.
 
 ### Against ClickHouse
 
-**ClickHouse 26.12.13.5 is faster at every one of these, 2 to 9 times.** The same 25.4M events from 2M users in both,
-each question written as ClickHouse SQL, both asked over HTTP, median ms of 5 runs on an Apple M4 Pro. All answers
-matched, including 20,000 users over 60 days.
+**Blood is faster on all eight: clearly on seven, and by only 7 to 11% on paths.** Blood has one table, in time order.
+ClickHouse 26.12.13.5 gets every question in up to four formulations on four table layouts, and its fastest one counts.
+Same 25.4M events from 2M users, both asked over HTTP, median ms of 9 runs, Apple M4 Pro, 1 Jan 2027. All 104 answers match.
 
-| | Blood | ClickHouse, sorted by time | ClickHouse, sorted by user |
-|---|---|---|---|
-| Report by month | 510 | 100 | 80 |
-| Funnel, 3 steps | 259 | 96 | 80 |
-| Funnel on a segment | 466 | 103 | 86 |
-| Retention | 464 | 84 | 77 |
-| Sessions | 1,236 | 672 | 577 |
-| Paths, top 8 | 1,223 | 500 | 408 |
-| RFM | 153 | 67 | 61 |
-| Segment count | 453 | 60 | 54 |
+| | Blood | ClickHouse, by time | by user | partitioned by user | by kind | Best ClickHouse / Blood |
+|---|---|---|---|---|---|---|
+| Report by month | 7.5 | 90 | 50 | 60 | 46 | 6.2x |
+| Funnel, 3 steps | 34 | 95 | 62 | 62 | 76 | 1.9x |
+| Funnel on a segment | 14 | 63 | 42 | 28 | 30 | 2.0x |
+| Retention | 28 | 74 | 48 | 38 | 64 | 1.3x |
+| Sessions | 47 | 136 | 108 | 86 | 124 | 1.8x |
+| Paths, top 8 | 40 | 95 | 61 | 44 | 85 | 1.1x |
+| RFM | 15 | 66 | 62 | 52 | 43 | 2.9x |
+| Segment count | 13 | 63 | 44 | 26 | 31 | 1.9x |
 
-Every Blood analysis copies the rows it reads into per-user lists and sorts them, even where a plain aggregation would
-do, and the table is not stored in user order. On 228,000 events Blood is as fast or faster (1 to 6 ms), where start-up
-costs dominate. The funnel's median time to finish is not compared: `windowFunnel` does not give it.
+Those users are numbered 0, 1, 2, ..., which suits Blood's bitmaps. With user numbers spread over the whole u32 range:
 
-Run it with `sh setup.sh --with-clickhouse && python3 -I bench/analytics.py`.
+| | Report | Funnel | On a segment | Retention | Sessions | Paths | RFM | Segment |
+|---|---|---|---|---|---|---|---|---|
+| Blood | 24 | 34 | 18 | 27 | 47 | 40 | 16 | 20 |
+| Best ClickHouse | 67 | 60 | 27 | 36 | 88 | 43 | 43 | 26 |
+| Best ClickHouse / Blood | 2.8x | 1.7x | 1.5x | 1.3x | 1.9x | 1.1x | 2.7x | 1.3x |
+
+**Read this with care.**
+
+- These are eight questions on one machine and made-up data. Blood's analyses are hand-written for a fixed 6-column
+  schema; ClickHouse answers any SQL. The questions were also the ones Blood was tuned on.
+- **An earlier version of this page was unfair to ClickHouse** on sessions and paths: it listed 577 and 408 ms, from slow
+  SQL. Written well, the same questions take about 86 and 44 ms. There may be faster formulations still; corrections are welcome.
+- ClickHouse could store pre-aggregated states, and so could Blood; neither does here.
+- The funnel's median time to finish is not compared, as `windowFunnel` does not give it.
+
+Run it with `sh setup.sh --with-clickhouse && python3 -I bench/analytics.py`, and add `2000000 90 9 spread` for the second table.
 
 ## Engine benchmarks
 
