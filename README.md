@@ -73,6 +73,18 @@ on; ClickHouse is the official build.
 The users here are numbered 0, 1, 2 and so on, which suits both. With the same users spread over the whole 32-bit range, Blood also led on all
 fifteen on every machine, by 1.1 to 5.1 times.
 
+**Many people at once.** With 1 to 64 clients asking, Blood gave 1.7 to 2.4 times as many answers per second as the best of three
+ClickHouse settings, and its slowest 1% took 30 to 54% as long:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/crowd-dark.svg">
+  <img src="docs/img/crowd-light.svg" alt="Answers per second and slowest answers for Blood and ClickHouse with 1 to 64 clients" width="900">
+</picture>
+
+A small question took 5.1 ms alone and 3.0 ms beside eight clients with large ones. ClickHouse's best settings took 2.8 and
+8.3 ms, and with one thread per query its slowest 1% beside the others was better: 8.8 ms, against 15.4. Blood keeps a lane free for small
+questions; ClickHouse ran without priorities. This was measured on the Mac only. [Details](docs/benchmarks.md#many-clients-at-once).
+
 **Read this with care.** These are fifteen questions on made-up data, and the ones Blood was tuned on. Its analyses are written by
 hand for one kind of table; ClickHouse answers any SQL, joins tables and runs on clusters. It could also store pre-aggregated
 states, and so could Blood; neither does here. An earlier version of this page was unfair to ClickHouse on two questions
@@ -105,6 +117,12 @@ sequenceDiagram
   A->>C: the same rows and key again
   C-->>A: duplicate
 ```
+
+**Queries run side by side,** up to twelve at once: four large ones and eight small ones, in separate lanes, first come first served.
+The block index tells beforehand about how many rows a query will read; above 4 million it is large. So a dashboard's short
+question doesn't wait behind somebody's retention report. The running queries share the cores, and all SQL
+queries together one allowance of 2 GB for their large group tables. Small tables, sorted rows and analytics commands don't count towards it. When 60 large or 24 small ones are already waiting, the next is told to come back
+later (503). Inserts have their own share of the HTTP workers, so queries can't take them all.
 
 **An analysis** never sorts all events. Blocks are in time order, so handing out their rows by user keeps each user's events in
 order too. Only users with late events need theirs sorted.
@@ -264,6 +282,8 @@ Every push is tested on Linux x86-64, Linux arm64 and macOS:
 - **Unit tests**, with simulated power loss before and after every write, sync and rename of the storage code.
 - **`kill -9` under load:** no confirmed event may be lost or stored twice, also when properties are changed right after.
 - **The same answers as ClickHouse** for the fifteen questions above, 28 SQL queries and 1,000 random ones.
+- **Questions during inserts:** 24 clients ask while 8 insert rows with new texts. Counts must include all rows confirmed
+  before the question and none sent after the answer. In the end, every analysis must match a fresh read of the files.
 - **20,000 SQL requests, most of them broken or hostile,** after which the server must still answer correctly.
 - **The same files, byte for byte,** on all three.
 
@@ -272,7 +292,7 @@ were caught.
 
 ## Limits
 
-- One process and one machine: no replication, clusters or joins, and one query at a time.
+- One process and one machine: no replication, clusters or joins.
 - Each database has one table of events. Properties can be added and renamed while no server has it open, but not removed.
 - Blocks are never merged, so events that arrive late make time filters skip less. Nothing can be deleted.
 - No authentication. Don't expose the port.

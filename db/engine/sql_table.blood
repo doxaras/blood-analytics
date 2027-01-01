@@ -16,8 +16,52 @@ const DENSE_WORDS: u64 = 524288
 const LOCAL_BITS: u64 = 4194304
 /// 1 GB.
 const MAX_BITS: u64 = 8589934592
-/// Partitioned tables may use this many words in total: 2 GB.
+/// The partitioned tables of all queries running at the same time may use this many words: 2 GB.
 pub const MAX_WORDS: u64 = 268435456
+
+/// What one query has taken of the words that `all` queries share. `fixed` of them are for tables
+/// whose size is known beforehand.
+pub struct Room { mine: std.sync.Atomic<u64>, fixed: std.sync.Atomic<u64>, short: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>, all: std.sync.Shared<std.sync.Atomic<u64>> }
+
+pub fn Room.of(all: std.sync.Shared<std.sync.Atomic<u64>>) -> Room {
+    Room { mine: std.sync.Atomic.new<u64>(0), fixed: std.sync.Atomic.new<u64>(0), short: std.sync.Atomic.new<bool>(false), over: std.sync.Atomic.new<bool>(false), all: all.share() }
+}
+
+/// Takes `n` words, if there are as many left. A query's hash tables may use `MAX_WORDS`; its fixed
+/// tables come on top if it runs alone, as there are only a few of them and each has its own limit.
+pub fn Room.take(r: Room, n: u64, fixed: bool) -> bool {
+    let seq = std.sync.Ordering.SeqCst
+    if n == 0 { return true }
+    let f = if fixed { r.fixed.fetch_add(n, seq) + n } else { r.fixed.load(seq) }
+    let mine = r.mine.fetch_add(n, seq) + n
+    let all = r.all.with { a => a.fetch_add(n, seq) + n }
+    let over = mine - f > MAX_WORDS
+    // `mine` is added to first and taken from last, so `all` is above it if there are others.
+    if !over && (all <= MAX_WORDS || all <= r.mine.load(seq)) { return true }
+    let _ = r.all.with { a => a.fetch_sub(n, seq) }
+    let _ = r.mine.fetch_sub(n, seq)
+    if over { r.over.store(true, seq) }
+    r.short.store(true, seq)
+    false
+}
+
+/// Why there wasn't enough, if there wasn't.
+pub fn Room.problem(r: Room) -> Option<str> {
+    if !Room.short(r) { return .None }
+    .Some(if r.over.load(std.sync.Ordering.SeqCst) { "too many groups or distinct values for memory" } else { CROWDED })
+}
+pub fn Room.short(r: Room) -> bool { r.short.load(std.sync.Ordering.SeqCst) }
+
+/// Gives everything back.
+pub fn Room.close(move r: Room) {
+    let Room { mine, fixed: _, short: _, over: _, all } = move r
+    let n = mine.load(std.sync.Ordering.Relaxed)
+    let _ = all.with { a => a.fetch_sub(n, std.sync.Ordering.Relaxed) }
+    std.sync.Shared.release_atomic(move all)
+}
+
+/// The same query may work once others have finished.
+pub const CROWDED: str = "not enough memory beside the other queries; try again"
 
 /// `rows` bounds the number of groups. `packed`: the only value and the group number fit in 32 bits each.
 /// `distinct`: only which numbers occur matters, not how often.
@@ -123,6 +167,9 @@ pub fn part_of(l: Layout) -> Part {
     Part { slots: d, used: 0, bits: 0, full: false }
 }
 
+/// The words that `part_of` needs for all partitions, apart from small ones.
+pub fn words_of(l: Layout) -> u64 { match l.mode { .Direct => l.range * (l.steps.len() + 1), .Bits => l.range / 64, _ => 0 } }
+
 @inline(always) priv fn hash64(k: u64) -> u64 { let x = k ^ (k >> 32); x.wrapping_mul(0x9e3779b97f4a7c15) }
 @inline(always) priv fn part_no(l: Layout, k: u64) -> u64 { if l.mode is .Hash { hash64(k) >> 57 } else if l.mode is .Bits { (k >> 9) & (PARTS - 1) } else { k & (PARTS - 1) } }
 /// The word of a partition in Bits mode that has the bit for `k`. Partitions take turns by 512 bits.
@@ -148,11 +195,11 @@ pub fn part_of(l: Layout) -> Part {
 }
 
 /// Makes room for `more` keys, unless that would take all tables over the limit.
-priv fn reserve(l: Layout, mut p: Part, more: u64, total: std.sync.Atomic<u64>) {
+priv fn reserve(l: Layout, mut p: Part, more: u64, room: Room) {
     let w = l.steps.len() + 2
     while !p.full && (p.used + more) * 2 > 1u64 << p.bits {
         let words = (1u64 << p.bits) * w
-        if total.fetch_add(words, std.sync.Ordering.Relaxed) + words > MAX_WORDS { p.full = true; return }
+        if !Room.take(room, words, false) { p.full = true; return }
         let old = std.mem.replace(mut p.slots, Vec.filled<u64>(words * 2, 0))
         p.bits = p.bits + 1
         p.used = 0
@@ -165,12 +212,12 @@ priv fn reserve(l: Layout, mut p: Part, more: u64, total: std.sync.Atomic<u64>) 
 }
 
 /// Adds a batch: rows of [key, values...], or one word `key << 32 | value` if packed.
-priv fn part_add(l: Layout, mut p: Part, batch: [u64], total: std.sync.Atomic<u64>) {
+priv fn part_add(l: Layout, mut p: Part, batch: [u64], room: Room) {
     let n = l.steps.len()
     let w = if l.packed { 1u64 } else { n + 1 }
     if l.mode is .Bits { for k in batch { let i = bit_word(k); p.slots[i] = p.slots[i] | (1u64 << (k & 63)) }; return }
     let hash = l.mode is .Hash
-    if hash { reserve(l, mut p, batch.len() / w, total); if p.full { return } }
+    if hash { reserve(l, mut p, batch.len() / w, room); if p.full { return } }
     let first: u64 = if hash { 2 } else { 1 }
     if l.packed && !hash && l.steps[0] is .Add {
         for x in batch { let at = (x >> 32) / PARTS * 2; p.slots[at] = p.slots[at].wrapping_add(1); p.slots[at + 1] = p.slots[at + 1].wrapping_add(x & 0xffffffff) }
@@ -198,17 +245,17 @@ pub fn Buffers.of(l: Layout) -> Buffers {
     Buffers { items: Vec.filled<u64>(PARTS * room, 0), lens: Vec.filled<u64>(PARTS, 0), room }
 }
 
-priv fn Buffers.flush(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, p: u64, total: std.sync.Atomic<u64>) {
+priv fn Buffers.flush(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, p: u64, room: Room) {
     let batch: [u64] = s.items.view_of()[p * s.room..p * s.room + s.lens[p]]
-    parts[p].with { mut m => part_add(l, mut m, batch, total) }
+    parts[p].with { mut m => part_add(l, mut m, batch, room) }
     s.lens[p] = 0
 }
 
-pub fn Buffers.finish(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, total: std.sync.Atomic<u64>) {
-    for p in 0..PARTS { if s.lens[p] > 0 { Buffers.flush(mut s, l, parts, p, total) } }
+pub fn Buffers.finish(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, room: Room) {
+    for p in 0..PARTS { if s.lens[p] > 0 { Buffers.flush(mut s, l, parts, p, room) } }
 }
 
-pub fn Buffers.add(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, key: [u64], regs: Vec<Vec<u64>>, total: std.sync.Atomic<u64>) {
+pub fn Buffers.add(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, key: [u64], regs: Vec<Vec<u64>>, room: Room) {
     let n = l.steps.len()
     let w = if l.packed { 1u64 } else { n + 1 }
     let none = Vec.new<u64>()
@@ -222,7 +269,7 @@ pub fn Buffers.add(mut s: Buffers, l: Layout, parts: Vec<std.sync.Mutex<Part>>, 
             for j in 1..std.num.max(n, 1) { s.items[at + 1 + j] = regs[l.args[j]][i] }
         }
         s.lens[p] = s.lens[p] + w
-        if s.lens[p] == s.room { Buffers.flush(mut s, l, parts, p, total) }
+        if s.lens[p] == s.room { Buffers.flush(mut s, l, parts, p, room) }
     }
 }
 

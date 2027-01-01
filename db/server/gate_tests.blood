@@ -1,0 +1,55 @@
+namespace server
+
+const SEQ: std.sync.Ordering = std.sync.Ordering.SeqCst
+
+/// Waits until `n` tickets have been given out.
+priv fn until_given(g: Gate, n: u64) needs { std.tasks.Tasks } { while (g.count.with { mut c => c.given }) < n { std.tasks.sleep(std.time.millis(1)) ?? () } }
+
+test "a gate never lets more than its room run, and nobody is left waiting" {
+    provide { std.tasks.PoolTasks } {
+        let g = Gate.new(3, 5)
+        defer Gate.close(move g)
+        let now = std.sync.Atomic.new<u64>(0)
+        let over = std.sync.Atomic.new<u64>(0)
+        let refused = std.sync.Atomic.new<u64>(0)
+        let done = std.sync.Atomic.new<u64>(0)
+        std.tasks.par_for([0u64, 1, 2, 3, 4, 5, 6, 7], { _c => for _ in 0..500u64 {
+            let r = Gate.pass(g, || -> u64 {
+                if now.fetch_add(1, SEQ) >= 3 { let _ = over.fetch_add(1, SEQ) }
+                now.fetch_sub(1, SEQ)
+            })
+            if r is .None { let _ = refused.fetch_add(1, SEQ) } else { let _ = done.fetch_add(1, SEQ) }
+        } })
+        assert over.load(SEQ) == 0
+        // Eight clients fit exactly.
+        assert refused.load(SEQ) == 0
+        assert done.load(SEQ) == 4000
+        assert Gate.running(g) == 0
+    }
+}
+
+test "a gate serves in order of arrival and refuses when it is full" {
+    provide { std.tasks.PoolTasks } {
+        let g = Gate.new(1, 3)
+        defer Gate.close(move g)
+        let hold = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move hold)
+        let order = std.sync.Mutex.new(Vec.new<u64>())
+        scope {
+            let a = fork { Gate.pass(g, || -> u64 { let _ = try hold.recv(); 0 }) ?? 99 }
+            until_given(g, 1)
+            let b = fork { Gate.pass(g, || -> u64 { order.with { mut v => v.push(1) }; 1 }) ?? 99 }
+            until_given(g, 2)
+            let c = fork { Gate.pass(g, || -> u64 { order.with { mut v => v.push(2) }; 2 }) ?? 99 }
+            until_given(g, 3)
+            let d = fork { Gate.pass(g, || -> u64 { order.with { mut v => v.push(3) }; 3 }) ?? 99 }
+            until_given(g, 4)
+            assert Gate.running(g) == 1
+            assert Gate.pass(g, || -> u64 { 9 }) is .None
+            let _ = hold.try_send(true)
+            assert a.join_ok() + b.join_ok() + c.join_ok() + d.join_ok() == 6
+        }
+        assert std.sync.Mutex.into_inner(move order) == [1, 2, 3]
+        assert Gate.pass(g, || -> u64 { 7 }) == .Some(7)
+    }
+}

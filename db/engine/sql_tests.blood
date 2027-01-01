@@ -67,3 +67,86 @@ test "ends of time ranges, impossible alternatives and wide signed values" {
         assert why(t, "SELECT quantileExact(0.5)((dur - 3) * ts * 1000000) FROM events") == "ok: 0\n"
     }
 }
+
+test "queries share one allowance of memory and give it back" {
+    let pk = encode(gen_chunk(0, 300000, 300000), 0)
+    let t = table_of(pk.data, pk.index)
+    // Too many possible groups for an array, so it needs a hash table that grows.
+    let q = "SELECT user * 1000003 + ts AS g, count() FROM events GROUP BY g ORDER BY g LIMIT 1"
+    let all = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move all)
+    provide { std.tasks.PoolTasks } {
+        assert (try run_sql_beside(t, q, all)).is_ok()
+        assert all.with { a => a.load(std.sync.Ordering.SeqCst) } == 0
+        let _ = all.with { a => a.fetch_add(MAX_WORDS - 1000, std.sync.Ordering.SeqCst) }
+        let r = try { run_sql_beside(t, q, all)? } catch { SqlError { what } => what }
+        assert r == CROWDED
+        assert all.with { a => a.load(std.sync.Ordering.SeqCst) } == MAX_WORDS - 1000
+        // A query that fails leaves room for the others, and one that needs no such table always runs.
+        let _ = all.with { a => a.fetch_add(5000, std.sync.Ordering.SeqCst) }
+        assert (try run_sql_beside(t, "SELECT count() FROM events", all)).is_ok()
+        let _ = all.with { a => a.fetch_sub(5000, std.sync.Ordering.SeqCst) }
+        // Small ones still run.
+        assert (try run_sql_beside(t, "SELECT kind, count() FROM events GROUP BY kind", all)).is_ok()
+        let _ = all.with { a => a.fetch_sub(MAX_WORDS - 1000, std.sync.Ordering.SeqCst) }
+        assert (try run_sql_beside(t, q, all)).is_ok()
+    }
+}
+
+priv fn rows_of(t: Table, d: Dict, q: str) -> u64 { try { question_rows(t, read_question(q, d)?) } catch { AnalyticsError { .. } => 99 } }
+
+test "the rows a query will look at are known from the index alone" {
+    // Ten full blocks, one after the other in time.
+    let n = BLOCK * 10
+    let pk = encode(gen_chunk(0, n, n), 0)
+    let none = std.bytes.Bytes.new()
+    let t = table_of(none, pk.index)
+    let first = zone(t, 0, 0)
+    let last = zone(t, 9, 1)
+    assert blocks(t) == 10
+    let all: [str; 4] = ["SELECT count() FROM events", "SELECT ts FROM events WHERE price = 5 LIMIT 3", "SELECT ts FROM events ORDER BY price LIMIT 3", "SELECT kind, count() FROM events GROUP BY kind LIMIT 1"]
+    for q in all { assert sql_rows(t, q) == n }
+    assert sql_rows(t, "SELECT ts FROM events LIMIT 3") == BLOCK
+    assert sql_rows(t, "SELECT ts FROM events LIMIT 70000") == BLOCK * 2
+    for q in ["SELECT ts FROM events ORDER BY ts DESC LIMIT 3", "SELECT ts FROM events ORDER BY ts LIMIT 3"] { assert sql_rows(t, q) <= BLOCK * 2 }
+    // Each worker sorts many rows before it can skip any.
+    assert sql_rows(t, "SELECT ts FROM events ORDER BY ts DESC LIMIT 10 OFFSET 900000") == n
+    assert sql_rows(t, "SELECT ts FROM events ORDER BY ts LIMIT 0") == n
+    assert sql_rows(t, "SELECT ts FROM events LIMIT 0") == 0
+    assert sql_rows(t, "SELECT count() FROM events WHERE ts > ${zone(t, 9, 0)}") == BLOCK
+    assert sql_rows(t, "SELECT nonsense") == 0
+    assert answer_rows(t, 3) == n
+    assert rows_between(t, first, last + 1) == n
+    assert rows_between(t, last + 1, std.u64.MAX) == 0
+    let d = Dict.new(Vec.new<str>())
+    let span = last - first + 1
+    let fifth = span / 5 / 60000
+    assert rows_of(t, d, "report events") == n
+    assert rows_of(t, d, "metrics") == 0
+    assert rows_of(t, d, "sessions last=${fifth}m") <= BLOCK * 3
+    assert rows_of(t, d, "sessions last=${fifth}m") >= BLOCK * 2
+    // The period before is read too.
+    let both = rows_of(t, d, "report events last=${fifth}m compare")
+    assert both >= BLOCK * 4 && both <= BLOCK * 5
+    // These look at all history.
+    assert rows_of(t, d, "retention last=${fifth}m") == n
+    assert rows_of(t, d, "segment last=${fifth}m where did purchase") == n
+}
+
+test "a query alone may have large fixed tables, and too much is not blamed on others" {
+    let all = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move all)
+    let big = Room.of(all)
+    assert Room.take(big, MAX_WORDS + 5, true)
+    assert Room.take(big, MAX_WORDS, false)
+    let other = Room.of(all)
+    assert Room.take(other, 0, true)
+    assert !Room.take(other, 1, false)
+    assert (Room.problem(other) ?? "") == CROWDED
+    Room.close(move other)
+    assert all.with { a => a.load(std.sync.Ordering.SeqCst) } == MAX_WORDS * 2 + 5
+    assert !Room.take(big, 1, false)
+    assert (Room.problem(big) ?? "") != CROWDED
+    Room.close(move big)
+    assert all.with { a => a.load(std.sync.Ordering.SeqCst) } == 0
+}

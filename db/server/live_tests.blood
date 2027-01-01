@@ -1,0 +1,52 @@
+namespace server
+
+/// A database with one property and nothing on disk.
+priv fn bare() -> Live {
+    let spare = Vec.new_linear<std.ReadMap>()
+    let c = engine.empty_chunk()
+    c.props.push(std.bytes.Bytes.new())
+    let segs = Vec.new<Segment>()
+    segs.push(Segment.of(1, c))
+    Live {
+        sealed: std.sync.Shared.new_mutex(Sealed { dir: "none", data: false, index: std.bytes.Bytes.new(), spare: move spare }), segs, props: 1,
+        dict: std.sync.Shared.new_mutex<engine.Dict>(engine.Dict.new(["version"])), fresh: std.bytes.Bytes.new(),
+        stats: Stats { rows: 0, batches: 0, flushes: 0, duplicates: 0 }, words: std.sync.Shared.new_atomic<u64>(0),
+    }
+}
+
+test "no query sees a row before the text it needs, and mappings don't pile up" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let live = std.sync.Shared.new_mutex<Live>(bare())
+        defer std.sync.Shared.release_mutex_with(move live, |move l: Live| { l.close() })
+        let bad = std.sync.Atomic.new<u64>(0)
+        let done = std.sync.Atomic.new<bool>(false)
+        std.tasks.par_for([0u64, 1, 2, 3], { who =>
+            if who == 0 {
+                // As the committer does: rows and their new texts in one step.
+                for i in 1..4001u64 { std.sync.Shared.with_mutex(live, |mut l: Live| {
+                    let r = engine.empty_chunk()
+                    r.ts.push_u64_le(i); r.user.push_u32_le(7); r.kind.push_byte(0); r.country.push_byte(0); r.dur.push_u32_le(0); r.price.push_u32_le(0)
+                    r.props.push(std.bytes.Bytes.new())
+                    r.props[0].push_u32_le(i.to_u32())
+                    engine.add_rows(mut l.segs[0].rest, r)
+                    engine.push_text(mut l.fresh, 0, "v${i}")
+                }) }
+                done.store(true, SEQ)
+            } else { loop {
+                let last = done.load(SEQ)
+                let (snap, read) = look(live, ANALYZE, "report events by version", true)
+                let n = snap.segs[0].rest.kind.len()
+                match read { .Ok(.Some(q)) => if q.sizes[0] < n + 1 { let _ = bad.fetch_add(1, SEQ) }, _ => { let _ = bad.fetch_add(1, SEQ) } }
+                let Snapshot { sealed, .. } = move snap
+                close_sealed(move sealed)
+                if last { break }
+            } }
+        })
+        assert bad.load(SEQ) == 0
+        let all = query(live, ANALYZE, "report events by version")?
+        assert all.split("\n").len() == 4003
+        for _ in 0..50u64 { let _ = query(live, ANALYZE, "metrics")? }
+        let spare = std.sync.Shared.with_mutex(live, |mut l: Live| -> u64 { std.sync.Shared.with_mutex(l.sealed, |mut s: Sealed| -> u64 { s.spare.len_linear() }) })
+        assert spare == 0
+    }
+}

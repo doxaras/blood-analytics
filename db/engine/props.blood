@@ -154,7 +154,7 @@ pub fn write_rows(b: Batch) -> std.bytes.Bytes {
 
 // ---- Texts on disk: for each one the property, its length and its bytes, in the order of numbering ----
 
-priv fn push_text(mut out: std.bytes.Bytes, prop: u64, text: str) {
+pub fn push_text(mut out: std.bytes.Bytes, prop: u64, text: str) {
     out.push_byte(prop.to_u8())
     out.push_byte(text.len().to_u8())
     out.push_str(text)

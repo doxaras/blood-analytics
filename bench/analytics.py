@@ -1,11 +1,12 @@
-"""python3 -I bench/analytics.py [USERS] [DAYS] [RUNS] [spread] [mobile]: the product analytics against ClickHouse, on the
+"""python3 -I bench/analytics.py [USERS] [DAYS] [RUNS] [spread] [mobile] [together]: the product analytics against ClickHouse, on the
 same made-up journeys, both asked over HTTP. ClickHouse gets every question in several formulations on four table
 layouts, and its fastest one counts. Every number must match before the times mean anything. With `spread`, user
 numbers are all over the u32 range instead of 0, 1, 2, ... With `mobile`, events have a platform, an app version and
-a campaign, and the questions are about those. Needs `sh setup.sh --with-clickhouse`."""
-import datetime, os, shutil, statistics as st, subprocess, sys, time, urllib.parse, urllib.request
+a campaign, and the questions are about those. With `together`, many clients ask them at the same time. Needs `sh setup.sh --with-clickhouse`."""
+import concurrent.futures, datetime, http.client, os, random, re, shutil, statistics as st, subprocess, sys, threading, time, urllib.parse, urllib.request
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 R = os.getcwd(); D = f"{R}/.data/analytics"; BP, CP = 18125, 18126
+TOGETHER = "together" in sys.argv; sys.argv = [x for x in sys.argv if x != "together"]
 HOW = [x for x in ("spread", "mobile") if x in sys.argv]; sys.argv = [x for x in sys.argv if x not in HOW]; MOBILE = "mobile" in HOW
 users, days, runs = (int(x) for x in (sys.argv[1:] + ["2000000", "90", "5"][len(sys.argv) - 1:]))
 DAY = 86400000; NAMES = ["view", "search", "click", "cart", "signup", "checkout", "purchase", "refund"]
@@ -181,17 +182,84 @@ def wait(port, path, server):
         except OSError: time.sleep(0.05)
     sys.exit(f"nothing on port {port}")
 
+# ---- Many clients at once ----
+
+def crowd(port, path, asks, clients, seconds, seed=1):
+    """Each client asks one question after another, at random, and checks every answer. A client that is told to come
+    back later does so, and its wait counts. Returns the milliseconds each answer took."""
+    took, bad, stop = [], [], time.perf_counter() + seconds
+    def client(n):
+        try: ask(n)
+        except Exception as x: bad.append(f"{type(x).__name__} {x}")
+    def ask(n):
+        r = random.Random(seed * 1000 + n); c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+        while time.perf_counter() < stop and not bad:
+            body, want = r.choice(asks); start = time.perf_counter()
+            while True:
+                c.request("POST", path, body); a = c.getresponse(); text = a.read().decode()
+                if a.status != 503: break
+                time.sleep(0.005)
+            took.append((time.perf_counter() - start) * 1000)
+            if a.status != 200 or text != want: bad.append((a.status, body, text[:300]))
+    ts = [threading.Thread(target=client, args=(n,)) for n in range(clients)]; start = time.perf_counter()
+    for t in ts: t.start()
+    for t in ts: t.join()
+    if bad: raise RuntimeError(f"WRONG under load: {bad[0]}")
+    return sorted(took), len(took) / (time.perf_counter() - start)
+def at(took, p): return took[min(len(took) - 1, int(len(took) * p))]
+
+def together(best, now, seconds=6):
+    """`best`: for each question, Blood's command and ClickHouse's fastest SQL."""
+    off = "use_query_cache=0&use_query_condition_cache=0"; day = now - DAY
+    def speed(sql): return st.median(timed(lambda: ch(sql)) for _ in range(9))
+    small = ("report events,users last=1d", min((f"SELECT count(), {f}(user) FROM {t} WHERE ts >= {day}" for f in ("uniqExact", "groupBitmap") for t, _ in TABLES), key=speed))
+    # Afresh, so that peak memory is that of this part. Then ClickHouse gets to compile its queries again.
+    stop(); start()
+    for _ in range(4):
+        for q in best + [small]: blood(q[0]); ch(q[1])
+    def side(i, ask): return [(q[i].encode(), ask(q[i])) for q in best], [(small[i].encode(), ask(small[i]))]
+    # ClickHouse also gets fewer threads per query, which can suit a crowd better.
+    ways = [("Blood", BP, "/analytics", *side(0, blood))] + [(f"ClickHouse{n}", CP, f"/?{off}{s}", *side(1, ch)) for n, s in
+            (("", ""), (", 4 threads", "&max_threads=4"), (", 1 thread", "&max_threads=1"))]
+    print(f"\n{len(best)} questions at random\n{'clients':>7}  {'':24}{'answers/s':>10}{'p50 ms':>9}{'p99 ms':>9}")
+    for clients in (1, 8, 32, 64):
+        for name, port, path, mix, _ in ways:
+            took, rate = crowd(port, path, mix, clients, seconds)
+            print(f"{clients:>7}  {name:24}{rate:>10.1f}{at(took, .5):>9.1f}{at(took, .99):>9.1f}", flush=True)
+    print(f"\na small question, over the last day, alone and while 8 clients ask the others\n{'':33}{'alone p50':>10}{'p99':>8}{'beside p50':>12}{'p99':>8}")
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    for name, port, path, mix, light in ways:
+        alone, _ = crowd(port, path, light, 1, 2); rest = pool.submit(crowd, port, path, mix, 8, seconds + 1, 2); time.sleep(.5)
+        beside, _ = crowd(port, path, light, 1, seconds - .5); rest.result()
+        print(f"{'':9}{name:24}{at(alone, .5):>10.1f}{at(alone, .99):>8.1f}{at(beside, .5):>12.1f}{at(beside, .99):>8.1f}", flush=True)
+
+    print("\npeak memory: " + ", ".join(f"{n} {peak(x.pid):,} MB" for n, x in zip(("ClickHouse", "Blood"), servers)))
+
+def peak(pid):
+    """Linux counts the file pages that Blood has mapped too. On macOS, resident size would count memory given back long ago."""
+    # ClickHouse's own process only watches over the real server, its child.
+    pid = int((subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split() or [pid])[0])
+    if sys.platform == "linux": return int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{pid}/status").read())[1]) // 1024
+    n, unit = re.search(r"phys_footprint_peak: ([\d.]+) (\w+)", subprocess.run(["footprint", "-p", str(pid)], capture_output=True, text=True).stdout).groups()
+    return int(float(n) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[unit])
+
 shutil.rmtree(D, ignore_errors=True); os.makedirs(D + "/ch")
 print(subprocess.run(["out/engine", "story", D + "/blood", str(users), str(days), *HOW], capture_output=True, text=True, check=True).stdout.strip())
 open(D + "/ch.xml", "w").write(f"""<clickhouse><logger><level>warning</level><console>1</console></logger><listen_host>127.0.0.1</listen_host><http_port>{CP}</http_port>
 <path>{D}/ch/</path><mark_cache_size>536870912</mark_cache_size><profiles><default/></profiles><quotas><default/></quotas>
 <users><default><password></password><networks><ip>127.0.0.1</ip></networks><profile>default</profile><quota>default</quota></default></users></clickhouse>""")
 servers = []
-try:
-    servers.append(subprocess.Popen([R + "/.tools/clickhouse/clickhouse", "server", "-C", D + "/ch.xml"], stdout=open(D + "/ch.log", "w"), stderr=subprocess.STDOUT, cwd=D))
+def start():
+    servers.append(subprocess.Popen([R + "/.tools/clickhouse/clickhouse", "server", "-C", D + "/ch.xml"], stdout=open(D + "/ch.log", "a"), stderr=subprocess.STDOUT, cwd=D))
     wait(CP, "/ping", servers[0])
-    servers.append(subprocess.Popen(["out/server", "serve", D + "/blood", str(BP)], stderr=open(D + "/blood.log", "w")))
+    servers.append(subprocess.Popen(["out/server", "serve", D + "/blood", str(BP)], stderr=open(D + "/blood.log", "a")))
     wait(BP, "/stats", servers[1])
+def stop():
+    while servers: s = servers.pop(); s.terminate(); s.wait()
+def timed(ask):
+    begin = time.perf_counter(); ask(); return (time.perf_counter() - begin) * 1000
+try:
+    start()
     for table, order in TABLES:
         ch(f"CREATE TABLE {table} (ts UInt64, user UInt32, kind UInt8, country UInt8, dur UInt32, price UInt32{PROPS}) ENGINE = MergeTree {order}")
     # The rows come from the generator, not from Blood's files, so a storage bug would show as a wrong answer.
@@ -202,9 +270,7 @@ try:
     for table, _ in TABLES: ch(f"OPTIMIZE TABLE {table} FINAL")
     now = int(ch("SELECT max(ts) + 1 FROM events"))
     print("ClickHouse", ch("SELECT version()").strip(), f"({ch('SELECT count() FROM events').strip()} rows)\n")
-    def timed(ask):
-        start = time.perf_counter(); ask(); return (time.perf_counter() - start) * 1000
-    checks = wrong = 0; lines = []
+    checks = wrong = 0; lines = []; winners = []
     for name, q in QUESTIONS:
         T, kept = {"Blood": []}, {}
         for table, _ in TABLES:
@@ -227,10 +293,12 @@ try:
             for k, sql in kept.items(): T[k].append(timed(lambda: ch(sql)))
         m = {k: st.median(T[k]) for k in ["Blood", *kept]}
         best = [min((m[k], k[1]) for k in kept if k[0] == table) for table, _ in TABLES]
+        winners.append((cmd, kept[min((m[k], k) for k in kept)[1]]))
         fastest, how = min(best); where = [t for t, _ in TABLES][best.index((fastest, how))]
         lines.append(f"{name:22}{m['Blood']:7.1f}" + "".join(f"{x:10.1f}" for x, _ in best) + f"{fastest / m['Blood']:8.2f}x  {where}, {how}")
     print(f"answers: {checks - wrong}/{checks} match\n\nmedian ms of {runs} runs, ClickHouse's fastest formulation on each table\n"
           f"{'':22}{'Blood':>7}{'by time':>10}{'by user':>10}{'by part.':>10}{'by kind':>10}{'lead':>9}  ClickHouse's best")
-    print("\n".join(lines)); sys.exit(1 if wrong else 0)
-finally:
-    for s in servers: s.terminate(); s.wait()
+    print("\n".join(lines), flush=True)
+    if TOGETHER and not wrong: together(winners, now)
+    sys.exit(1 if wrong else 0)
+finally: stop()

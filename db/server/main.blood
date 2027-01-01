@@ -9,7 +9,15 @@ const ANALYTICS: u32 = 5
 const MAX_SQL: u64 = 65536
 const MAX_BODY: u64 = 8388608
 /// Requests waiting for a flush at the same time, each on its own thread. More get a 503.
-const WORKERS: u64 = 128
+const WORKERS: u64 = 176
+/// Queries that look at more rows than this are large.
+const LARGE: u64 = 4000000
+/// Large and small queries that run at the same time, and how many more of each may wait. That leaves
+/// 80 workers to inserts.
+const LARGE_RUNNING: u64 = 4
+const LARGE_WAITING: u64 = 60
+const SMALL_RUNNING: u64 = 8
+const SMALL_WAITING: u64 = 24
 
 priv layer Routes(): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -67,15 +75,18 @@ priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, names: Vec<str>, 
     }
 }
 
-priv fn respond(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> http.Response needs { std.tasks.Tasks } {
-    try { http.Response.text(200u16, query(live, q, text)?) } catch { QueryError { what } => http.Response.text(400u16, "${what}\n") }
+priv fn respond(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> http.Response needs { std.tasks.Tasks, std.sys.Fs } {
+    try { http.Response.text(200u16, query(live, q, text)?) } catch { QueryError { what, ours } => http.Response.text(if ours { 503u16 } else { 400u16 }, "${what}\n") }
 }
 
-priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>, names: Vec<str>, first: u64): http.WorkerHandler
-    needs { std.tasks.Tasks, std.sys.Clock }
+priv fn ask(gates: std.sync.Shared<Gates>, live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> http.Response needs { std.tasks.Tasks, std.sys.Fs } {
+    let large = rows_for(live, q, text) > LARGE
+    gates.with { g => if large { Gate.pass(g.large, || respond(live, q, text)) } else { Gate.pass(g.small, || respond(live, q, text)) } } ?? http.Response.text(503u16, "too many queries\n")
+}
+
+priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>, gates: std.sync.Shared<Gates>, names: Vec<str>, first: u64): http.WorkerHandler
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs }
 {
-    // Queries run one at a time. Limit how many wait, to keep most workers for inserts.
-    let queued: std.sync.Semaphore = std.sync.Semaphore.new(16)
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(match meta.route_id {
             INSERT => insert(req, jobs, names, first),
@@ -83,21 +94,18 @@ priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mute
                 let q: Option<u64> = try std.num.parse_u64(req.param(0) ?? "")
                 match q {
                     .Some(n) if n >= 1 && n <= 8 => {
-                        let r = queued.try_with_permit(1) { respond(live, n, "") }
-                        r ?? http.Response.text(503u16, "too many queries\n")
+                        ask(gates, live, n, "")
                     }
                     _ => http.Response.status(404u16),
                 }
             }
             SQL => {
                 let text = std.bytes.to_str(req.body_bytes()) ?? ""
-                let r = queued.try_with_permit(1) { respond(live, 0, text) }
-                r ?? http.Response.text(503u16, "too many queries\n")
+                ask(gates, live, 0, text)
             }
             ANALYTICS => {
                 let text = std.bytes.to_str(req.body_bytes()) ?? ""
-                let r = queued.try_with_permit(1) { respond(live, ANALYZE, text) }
-                r ?? http.Response.text(503u16, "too many queries\n")
+                ask(gates, live, ANALYZE, text)
             }
             _ => {
                 let s = std.sync.Shared.with_mutex(live, |mut l: Live| -> Stats { l.stats })
@@ -122,6 +130,8 @@ priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
         let Job { rows: _, id: _, reply } = move j
         std.sync.Sink.release(move reply)
     })
+    let gates = std.sync.Shared.new<Gates>(Gates { large: Gate.new(LARGE_RUNNING, LARGE_WAITING), small: Gate.new(SMALL_RUNNING, SMALL_WAITING) })
+    defer std.sync.Shared.release_with(move gates, |move g: Gates| { Gates.close(move g) })
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: WORKERS }, workers: WORKERS })?
     defer pool.release()
     let watch = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
@@ -138,7 +148,7 @@ priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
     let done = std.sync.Channel.new<Option<engine.Packs>>(1)
     defer std.sync.Channel.release(move done)
     let broken = std.sync.Atomic.new<bool>(false)
-    provide { http.SseHub.None, Work(jobs, live, names, first) } {
+    provide { Share(gates), http.SseHub.None, Work(jobs, live, gates, names, first) } {
         scope {
             let committer = fork { if hand.try_recv() is .Ok(mine) { commit_loop(move mine, jobs, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) } }
             let sealer = fork { seal_loop(dir, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) }

@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" width="900" height="300" role="img" aria-label="Answers per second and slowest answers for Blood and ClickHouse with 1 to 64 clients" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+<rect width="900" height="300" rx="8" fill="#ffffff"/>
+<text x="20.0" y="30.0" fill="#191919" text-anchor="start" font-size="17" font-weight="600">Many clients asking at the same time</text>
+<text x="20.0" y="50.0" fill="#666666" text-anchor="start">Eight questions at random on 25.4M events, over HTTP. macOS, Apple M4 Pro</text>
+<rect x="20" y="62" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="38.0" y="72.5" fill="#191919" text-anchor="start">Blood</text>
+<rect x="92" y="62" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="110.0" y="72.5" fill="#191919" text-anchor="start">ClickHouse, the best of three settings</text>
+<text x="20.0" y="106.0" fill="#191919" text-anchor="start" font-weight="600">Answers per second: higher is better</text>
+<text x="85.0" y="138.0" fill="#191919" text-anchor="end">1 client</text>
+<path d="M95 120h157.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-157.8z" fill="#257de0"/>
+<text x="262.8" y="131.0" fill="#191919" text-anchor="start" font-size="12">39</text>
+<path d="M95 135h88.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-88.9z" fill="#f47230"/>
+<text x="193.9" y="146.0" fill="#666666" text-anchor="start" font-size="12">22</text>
+<text x="85.0" y="180.0" fill="#191919" text-anchor="end">8 clients</text>
+<path d="M95 162h256.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-256.9z" fill="#257de0"/>
+<text x="361.9" y="173.0" fill="#191919" text-anchor="start" font-size="12">63</text>
+<path d="M95 177h103.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-103.7z" fill="#f47230"/>
+<text x="208.7" y="188.0" fill="#666666" text-anchor="start" font-size="12">26</text>
+<text x="85.0" y="222.0" fill="#191919" text-anchor="end">32 clients</text>
+<path d="M95 204h249.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-249.0z" fill="#257de0"/>
+<text x="354.0" y="215.0" fill="#191919" text-anchor="start" font-size="12">61</text>
+<path d="M95 219h108.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-108.3z" fill="#f47230"/>
+<text x="213.3" y="230.0" fill="#666666" text-anchor="start" font-size="12">27</text>
+<text x="85.0" y="264.0" fill="#191919" text-anchor="end">64 clients</text>
+<path d="M95 246h239.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-239.9z" fill="#257de0"/>
+<text x="344.9" y="257.0" fill="#191919" text-anchor="start" font-size="12">59</text>
+<path d="M95 261h100.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-100.4z" fill="#f47230"/>
+<text x="205.4" y="272.0" fill="#666666" text-anchor="start" font-size="12">25</text>
+<text x="455.0" y="106.0" fill="#191919" text-anchor="start" font-weight="600">Slowest 1%, ms or longer: lower is better</text>
+<text x="520.0" y="138.0" fill="#191919" text-anchor="end">1 client</text>
+<path d="M530 120h4.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-4.0z" fill="#257de0"/>
+<text x="544.0" y="131.0" fill="#191919" text-anchor="start" font-size="12">51</text>
+<path d="M530 135h4.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-4.0z" fill="#f47230"/>
+<text x="544.0" y="146.0" fill="#666666" text-anchor="start" font-size="12">94</text>
+<text x="520.0" y="180.0" fill="#191919" text-anchor="end">8 clients</text>
+<path d="M530 162h10.2a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-10.2z" fill="#257de0"/>
+<text x="550.2" y="173.0" fill="#191919" text-anchor="start" font-size="12">216</text>
+<path d="M530 177h33.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-33.4z" fill="#f47230"/>
+<text x="573.4" y="188.0" fill="#666666" text-anchor="start" font-size="12">569</text>
+<text x="520.0" y="222.0" fill="#191919" text-anchor="end">32 clients</text>
+<path d="M530 204h38.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-38.3z" fill="#257de0"/>
+<text x="578.3" y="215.0" fill="#191919" text-anchor="start" font-size="12">644</text>
+<path d="M530 219h135.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-135.0z" fill="#f47230"/>
+<text x="675.0" y="230.0" fill="#666666" text-anchor="start" font-size="12">2,118</text>
+<text x="520.0" y="264.0" fill="#191919" text-anchor="end">64 clients</text>
+<path d="M530 246h75.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-75.7z" fill="#257de0"/>
+<text x="615.7" y="257.0" fill="#191919" text-anchor="start" font-size="12">1,214</text>
+<path d="M530 261h256.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4h-256.9z" fill="#f47230"/>
+<text x="796.9" y="272.0" fill="#666666" text-anchor="start" font-size="12">3,973</text>
+</svg>

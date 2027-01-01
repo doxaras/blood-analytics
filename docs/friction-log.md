@@ -16,6 +16,11 @@
 - Good surprises: the disk simulator and crash sweep ship in the standard library, and the compiler caught a leaked lock
   on a test's error path.
 - A package that others depend on can't also be a program, hence the separate `cli` package.
-- A file mapping (`std.ReadMap`) can't be shared between threads without a mutex, so queries take turns.
+- A file mapping (`std.ReadMap`) can't be shared between threads without a mutex, so each running query borrows one of its own.
+  They all show the same memory, so this costs little.
+- Neither `Mutex` nor `Semaphore` is fair: under load some queries waited six seconds while others went ahead of them. There
+  is no fair one in the standard library, so the server has its own, with numbered tickets (`db/server/gate.blood`).
+- A nice surprise: `Tasks` is an effect, so a layer of a few lines that changes `width()` makes running queries share the cores.
+  The query code didn't change.
 - The `http` library worked first time, including draining on SIGTERM and handing requests to worker threads.
 - No wrong answers or memory errors so far.

@@ -32,6 +32,6 @@ if [ "${1:-}" = --with-clickhouse ] && [ ! -x .tools/clickhouse/clickhouse ]; th
   mv .tools/clickhouse/download .tools/clickhouse/clickhouse
 fi
 cd db
-echo "== tests"; ../b test engine; ../b test dash
+echo "== tests"; ../b test engine; ../b test server; ../b test dash
 echo "== building"; for x in cli:engine server:server dash:dash; do BLOOD_CPU=native ../b build "${x%:*}.main" -o "../out/${x#*:}"; done
 echo "ready. Try: bash bench/live.sh"

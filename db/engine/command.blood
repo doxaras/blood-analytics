@@ -244,7 +244,7 @@ priv fn condition(words: Vec<str>, d: Dict) -> (Vec<Term>, Vec<(u64, u64)>) fail
 }
 
 /// A command split into its parts.
-priv struct Request {
+pub struct Request {
     verb: str,
     /// The metric list or funnel steps.
     what: str,
@@ -391,8 +391,38 @@ const MAX_LINES: u64 = 100000
 pub fn run_analytics(t: Table, line: str) -> str needs { std.tasks.Tasks } fails { AnalyticsError } { run_analytics_with(t, Dict.new(Vec.new<str>()), line)? }
 
 /// Runs one command over `t`, whose properties are described by `d`.
-pub fn run_analytics_with(t: Table, d: Dict, line: str) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+pub fn run_analytics_with(t: Table, d: Dict, line: str) -> str needs { std.tasks.Tasks } fails { AnalyticsError } { run_question(t, read_question(line, d)?)? }
+
+/// A command whose texts have been looked up, so that it can run while others add texts. `d` only has
+/// the texts of the property to split by.
+pub struct Question { r: Request, d: Dict, sizes: Vec<u64> }
+
+pub fn read_question(line: str, d: Dict) -> Question fails { AnalyticsError } {
     let r = parse(line, d)?
+    let split = Dict.find(d, r.by)
+    let q = Question { r, d: Dict { names: d.names.clone(), texts: Vec.new<Map<str, u32>>() }, sizes: Vec.new<u64>() }
+    for p in 0..d.names.len() {
+        q.sizes.push(d.texts[p].len())
+        q.d.texts.push(if split == .Some(p) { d.texts[p].clone() } else { no_texts() })
+    }
+    q
+}
+
+/// How many rows of `t` it has to look at, as far as the index tells. `t` needs no data.
+pub fn question_rows(t: Table, q: Question) -> u64 {
+    let r = q.r.clone()
+    if r.verb == "metrics" || r.verb == "properties" { return 0 }
+    let s = try { scope_of(r, data_end(t))? } catch { AnalyticsError { .. } => return 0 }
+    // These also look outside the time range.
+    if r.verb == "retention" || s.within.len() > 0 { return t.rows }
+    let back = if r.compare && s.to != std.u64.MAX { std.num.min(s.to - s.from, s.from) } else { 0u64 }
+    rows_between(t, s.from - back, s.to)
+}
+
+/// Runs it over `t`, which must not have rows with texts newer than the question.
+pub fn run_question(t: Table, q: Question) -> str needs { std.tasks.Tasks } fails { AnalyticsError } {
+    let r = q.r.clone()
+    let d = q.d.clone()
     let now = data_end(t)
     let s = scope_of(r, now)?
     match r.verb {
@@ -403,7 +433,7 @@ pub fn run_analytics_with(t: Table, d: Dict, line: str) -> str needs { std.tasks
         }
         "properties" => {
             let o = "property\tdifferent_texts\n"
-            for p in 0..d.names.len() { o.push("${d.names[p]}\t${d.texts[p].len() - 1}\n") }
+            for p in 0..d.names.len() { o.push("${d.names[p]}\t${q.sizes[p] - 1}\n") }
             o
         }
         "report" => run_report(t, d, r, s)?,

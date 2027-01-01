@@ -25,12 +25,12 @@
 <text x="475.0" y="288.5" text-anchor="middle" fill="#a8a8a8" font-size="12">in memory</text>
 <rect x="600" y="244" width="240" height="62" rx="7" fill="#1b2f47" stroke="#338ced" stroke-width="1.3"/>
 <text x="720.0" y="263.0" text-anchor="middle" fill="#efefef" font-size="14" font-weight="600">Query engine</text>
-<text x="720.0" y="280.0" text-anchor="middle" fill="#a8a8a8" font-size="12">analytics and SQL,</text>
-<text x="720.0" y="297.0" text-anchor="middle" fill="#a8a8a8" font-size="12">on all cores</text>
+<text x="720.0" y="280.0" text-anchor="middle" fill="#a8a8a8" font-size="12">4 large + 8 small at once,</text>
+<text x="720.0" y="297.0" text-anchor="middle" fill="#a8a8a8" font-size="12">sharing all cores</text>
 <path d="M250 194V242" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
 <text x="260" y="223" text-anchor="start" fill="#a8a8a8" font-size="12">rows</text>
 <path d="M700 194V242" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
-<text x="710" y="223" text-anchor="start" fill="#a8a8a8" font-size="12">questions</text>
+<text x="710" y="223" text-anchor="start" fill="#a8a8a8" font-size="12">two lanes</text>
 <path d="M350 275H398" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
 <path d="M550 275H598" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#a)"/>
 <text x="374" y="234" text-anchor="middle" fill="#a8a8a8" font-size="12">after the flush</text>

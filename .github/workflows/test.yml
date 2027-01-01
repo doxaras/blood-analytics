@@ -33,6 +33,8 @@ jobs:
           python3 -I bench/crash_serve.py 15
           python3 -I bench/crash_props.py 15
           python3 -I bench/crash_change.py 15
+      - name: Questions while others insert
+        run: python3 -I bench/crowd.py 20
       - name: Broken and hostile requests
         run: python3 -I bench/garbage.py
       # Only the answers matter here: shared machines are no place to measure speed.

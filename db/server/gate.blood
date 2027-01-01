@@ -1,0 +1,59 @@
+namespace server
+
+// Who runs when many ask at once. A lock or semaphore lets whoever comes at the right moment go
+// first, so under load some would wait for seconds while others are served again and again.
+
+priv struct Count { given: u64, finished: u64 }
+
+/// Lets `room` queries run at a time and `queue` more wait, first come, first served. Each takes a
+/// numbered ticket, and ticket `n` may run once `n < finished + room`.
+pub struct Gate { room: u64, count: std.sync.Mutex<Count>, calls: Vec<std.sync.Semaphore> }
+
+pub fn Gate.new(room: u64, queue: u64) -> Gate {
+    let calls = Vec.new<std.sync.Semaphore>()
+    // Waiting tickets follow each other and are fewer than this, so each has its own.
+    for _ in 0..room + queue { calls.push(std.sync.Semaphore.new(0)) }
+    Gate { room, count: std.sync.Mutex.new(Count { given: 0, finished: 0 }), calls }
+}
+
+pub fn Gate.close(move g: Gate) { let Gate { room: _, count, calls: _ } = move g; let _ = std.sync.Mutex.into_inner(move count) }
+
+/// Queries running now.
+pub fn Gate.running(g: Gate) -> u64 { g.count.with { mut c => std.num.min(g.room, c.given - c.finished) } }
+
+/// Runs `f` when it is its turn, or gives `None` at once if too many are waiting.
+pub fn Gate.pass<R>(g: Gate, f: || -> R) -> Option<R> {
+    let size = g.calls.len()
+    let ticket = g.count.with { mut c =>
+        if c.given - c.finished >= size { return Option<(u64, bool)>.None }
+        c.given = c.given + 1
+        Option<(u64, bool)>.Some((c.given - 1, c.given - 1 < c.finished + g.room))
+    }
+    let (n, now) = ticket ?? return .None
+    if !now { g.calls[n % size].acquire(1) }
+    let out = f()
+    let next = g.count.with { mut c =>
+        c.finished = c.finished + 1
+        // The one whose turn it is now, unless it hasn't come yet: then it won't wait.
+        let n = c.finished + g.room - 1
+        if n < c.given { Option<u64>.Some(n) } else { Option<u64>.None }
+    }
+    if next is .Some(x) { g.calls[x % size].release(1) }
+    .Some(out)
+}
+
+/// Separate lines for large and small queries, so that a small one never waits for large ones. A large
+/// one takes more memory too, so few of them run together.
+pub struct Gates { large: Gate, small: Gate }
+
+pub fn Gates.close(move g: Gates) { let Gates { large, small } = move g; Gate.close(move large); Gate.close(move small) }
+
+/// Shares the cores. Each running query splits its work for its part of them, where a small one counts
+/// a quarter, as it is soon done and a large one keeps the width it starts with.
+pub layer Share(gates: std.sync.Shared<Gates>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 {
+        let n = std.num.max(4, gates.with { g => Gate.running(g.large) * 4 + Gate.running(g.small) })
+        std.num.max(1, (std.tasks.Tasks.width() * 4 + n - 1) / n)
+    }
+    ..
+}

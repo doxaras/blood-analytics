@@ -353,9 +353,23 @@ pub fn q7(t: Table) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
     out
 }
 
+/// The rows of blocks with any from `from` up to `to`.
+pub fn rows_between(t: Table, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for b in 0..blocks(t) { if zone(t, b, 1) >= from && zone(t, b, 0) < to { n = n + block_rows(t, b) } }
+    n
+}
+
+const Q4_DAY: u64 = 10
+/// How many rows `answer` has to look at. `t` needs no data.
+pub fn answer_rows(t: Table, q: u64) -> u64 {
+    let day = BASE_MS + Q4_DAY * 86400000
+    if q == 4 { rows_between(t, day, day + 86400000) } else { t.rows }
+}
+
 /// Runs a query and returns its answer as tab-separated lines, the way ClickHouse prints it.
 pub fn answer(t: Table, q: u64) -> str needs { std.tasks.Tasks } {
-    let day = BASE_MS + 10 * 86400000
+    let day = BASE_MS + Q4_DAY * 86400000
     let o = ""
     match q {
         1 => o.push("${q1(t, 30000)}\n"),

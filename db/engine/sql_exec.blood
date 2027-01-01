@@ -305,7 +305,7 @@ priv fn Worker.of(e: Exec) -> Worker {
 }
 
 /// Tables shared by the workers, for the layouts that are partitioned.
-priv struct Shared { main: Vec<std.sync.Mutex<Part>>, sides: Vec<Vec<std.sync.Mutex<Part>>>, words: std.sync.Atomic<u64>, found: std.sync.Atomic<u64>, worst: std.sync.Atomic<u64> }
+priv struct Shared { main: Vec<std.sync.Mutex<Part>>, sides: Vec<Vec<std.sync.Mutex<Part>>>, room: Room, found: std.sync.Atomic<u64>, worst: std.sync.Atomic<u64> }
 
 priv fn parts_of(l: Layout) -> Vec<std.sync.Mutex<Part>> {
     let v = Vec.new_linear<std.sync.Mutex<Part>>()
@@ -503,14 +503,14 @@ priv fn Worker.check(mut w: Worker, t: Table, b: u64, k: u64, r: [Range], c: Che
         if vary { dense_add(e.main, mut w.main, w.key.view_of()[0..n], w.vm.regs) } else { dense_add_one(e.main, mut w.main, base, w.vm.regs, n) }
     }
     if !vary && (!(e.main.mode is .Dense) || e.sides.len() > 0) { fill64(mut w.key, base) }
-    if !(e.main.mode is .Dense) { w.main_out.add(e.main, sh.main, w.key.view_of()[0..n], w.vm.regs, sh.words) }
+    if !(e.main.mode is .Dense) { w.main_out.add(e.main, sh.main, w.key.view_of()[0..n], w.vm.regs, sh.room) }
     for s in 0..e.sides.len() {
         let side: view Side = e.sides[s]
         w.vm.run(nodes, r, side.arg, n)?
         let sub = if side.width == 0 { 0u64 } else { side.lo.to_u64() }
         if vary { scale(w.key, 0, side.width, 0, mut w.side_key, n); scale_add(w.vm.regs[side.arg], sub, 1, mut w.side_key, n) }
         else { scale(w.vm.regs[side.arg], sub, 1, base * side.width, mut w.side_key, n) }
-        if side.layout.local() { dense_add(side.layout, mut w.sides[s], w.side_key.view_of()[0..n], w.vm.regs) } else { w.side_out[s].add(side.layout, sh.sides[s], w.side_key.view_of()[0..n], w.vm.regs, sh.words) }
+        if side.layout.local() { dense_add(side.layout, mut w.sides[s], w.side_key.view_of()[0..n], w.vm.regs) } else { w.side_out[s].add(side.layout, sh.sides[s], w.side_key.view_of()[0..n], w.vm.regs, sh.room) }
     }
 }
 
@@ -645,16 +645,61 @@ priv fn drop_partitions(move v: Vec<std.sync.Mutex<Part>>) {
     Vec.drain_with(move v) { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
 }
 
+/// The worst (highest) value a sort key can have in a block.
+priv fn worst_key(nodes: [Node], r: [Range], k: u64) -> u64 {
+    let x = nodes[k]
+    let v = if x.op is .Up | .Down { x.a } else { k }
+    if !r[v].known { return std.u64.MAX }
+    let flip: u64 = if nodes[v].ty is .I { SIGN } else { 0 }
+    if x.op is .Down { ~(r[v].lo.to_u64() ^ flip) } else { r[v].hi.to_u64() ^ flip }
+}
+
+/// About how many rows of `t` it has to look at, as far as the index tells. `t` needs no data. A query
+/// that will be refused counts as none.
+pub fn sql_rows(t: Table, sql: str) -> u64 {
+    let e = try { prepare(t, plan_sql(sql)?)? } catch { SqlError { .. } => return 0 }
+    // Without conditions, the first blocks have enough rows for a LIMIT. If sorted, only blocks that
+    // could have better ones are read after that.
+    let limited = e.plan.filters.len() == 0 && !e.plan.grouped && e.plan.limit is .Some(_) && (e.any || e.keep > 0)
+    // Each worker sorts about this many rows before it knows what to skip. 64 workers are plenty.
+    let need = if e.any { e.keep } else { 2 * std.num.max(e.keep, 1024) * 64 }
+    let n: u64 = 0
+    let worst: u64 = 0
+    let r = Vec.new<Range>()
+    for b in e.live {
+        if limited && e.any && n >= need { break }
+        if limited && !e.any {
+            node_ranges(e.plan.row, column_ranges(t, b), mut r)
+            if n >= need && best_key(e.plan.row, r, e.plan.order[0].0) > worst { break }
+            if n < need { worst = std.num.max(worst, worst_key(e.plan.row, r, e.plan.order[0].0)) }
+        }
+        n = n + block_rows(t, b)
+    }
+    n
+}
+
 /// Runs `sql` and returns its result as tab-separated lines, like ClickHouse.
 pub fn run_sql(t: Table, sql: str) -> str needs { std.tasks.Tasks } fails { SqlError } {
+    let all = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move all)
+    run_sql_beside(t, sql, all)?
+}
+
+/// The same, while other queries use `all` words of memory.
+pub fn run_sql_beside(t: Table, sql: str, all: std.sync.Shared<std.sync.Atomic<u64>>) -> str needs { std.tasks.Tasks } fails { SqlError } {
     let e = prepare(t, plan_sql(sql)?)?
+    let room = Room.of(all)
+    let fixed = words_of(e.main)
+    for s in e.sides { fixed = fixed + words_of(s.layout) }
+    if !Room.take(room, fixed, true) { let what = Room.problem(room) ?? CROWDED; Room.close(move room); fail SqlError { what } }
     let sides = Vec.new_linear<Vec<std.sync.Mutex<Part>>>()
     for s in e.sides { sides.push_linear(parts_of(s.layout)) }
-    let sh = Shared { main: parts_of(e.main), sides: move sides, words: std.sync.Atomic.new<u64>(0), found: std.sync.Atomic.new<u64>(0), worst: std.sync.Atomic.new<u64>(std.u64.MAX) }
+    let sh = Shared { main: parts_of(e.main), sides: move sides, room, found: std.sync.Atomic.new<u64>(0), worst: std.sync.Atomic.new<u64>(std.u64.MAX) }
     let r = try collect(e, t, sh)
-    let Shared { main, sides: old, words: _, found: _, worst: _ } = move sh
+    let Shared { main, sides: old, room: used, found: _, worst: _ } = move sh
     drop_partitions(move main)
     Vec.drain_with(move old) { move v => drop_partitions(move v) }
+    Room.close(move used)
     print_rows(e, r?)?
 }
 
@@ -664,16 +709,16 @@ priv fn collect(e: Exec, t: Table, sh: Shared) -> Vec<Top> needs { std.tasks.Tas
         let w = Worker.of(e)
         let i = claim(next)
         while i < e.live.len() && w.error is .None {
-            if e.any && sh.found.load(std.sync.Ordering.Relaxed) >= e.keep { break }
+            if Room.short(sh.room) || e.any && sh.found.load(std.sync.Ordering.Relaxed) >= e.keep { break }
             try { w.block(e, t, e.live[i], sh)? } catch { SqlError { what } => { w.error = .Some(what) } }
             i = claim(next)
         }
-        if e.plan.grouped && !(e.main.mode is .Dense) { w.main_out.finish(e.main, sh.main, sh.words) }
-        for s in 0..w.side_out.len() { if !e.sides[s].layout.local() { w.side_out[s].finish(e.sides[s].layout, sh.sides[s], sh.words) } }
+        if e.plan.grouped && !(e.main.mode is .Dense) { w.main_out.finish(e.main, sh.main, sh.room) }
+        for s in 0..w.side_out.len() { if !e.sides[s].layout.local() { w.side_out[s].finish(e.sides[s].layout, sh.sides[s], sh.room) } }
         w
     })
     for w in work { if w.error is .Some(what) { fail SqlError { what: what.clone() } } }
-    if sh.words.load(std.sync.Ordering.Relaxed) > MAX_WORDS { fail SqlError { what: "too many groups or distinct values for memory" } }
+    if Room.problem(sh.room) is .Some(what) { fail SqlError { what } }
     if !e.plan.grouped { let v = Vec.new<Top>(); for w in work { v.push(w.top.clone()) }; return v }
 
     let counts = Vec.new<Counts>()

@@ -6,27 +6,31 @@ namespace server
 // next log. Queries touch neither: they snapshot `Live`, which only holds durable rows.
 
 /// The packed part of a snapshot. Appending to data.pak never changes the mapped bytes. A mapping
-/// can't be shared between threads directly, so a query holds a lock on it. Queries use every core
-/// and gain nothing from overlapping. The committer only ever swaps the handle, without this lock.
-pub struct Sealed { map: std.ReadMap, index: std.bytes.Bytes }
+/// can't be shared between threads, so each running query borrows one of its own from `spare`, or
+/// makes one if there is none. They all show the same memory.
+pub struct Sealed { dir: str, data: bool, index: std.bytes.Bytes, spare: Vec<std.ReadMap> }
 
 pub struct Live {
     sealed: std.sync.Shared<std.sync.Mutex<Sealed>>,
     /// Rows not in `sealed` yet. While a seal runs, the first of two segments is the one being sealed.
     segs: Vec<Segment>,
-    /// The texts that the properties refer to. Copying them for each query would be slow, so queries share
-    /// this, one at a time. The committer doesn't touch it, as it would have to wait: it leaves new
-    /// texts in `fresh`, as they are stored on disk, and the next query adds them.
+    props: u64,
+    /// The texts that the properties refer to. Copying them for each query would be slow, so queries
+    /// lock this while they look theirs up. The committer doesn't touch it, as it would have to wait:
+    /// it leaves new texts in `fresh`, as they are stored on disk, and the next query adds them.
+    /// Lock this before `Live`, never after.
     dict: std.sync.Shared<std.sync.Mutex<engine.Dict>>,
     fresh: std.bytes.Bytes,
     stats: Stats,
+    /// Words that the tables of running SQL queries take, all together.
+    words: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
 /// Rows in arrival order: `pack` holds the first ones as full blocks, `rest` the others raw. Queries
 /// do the packing and leave it here for the next one. `number` is that of the log.
 pub struct Segment { number: u64, pack: engine.Packed, rest: engine.Chunk }
 
-priv fn Segment.of(number: u64, rest: engine.Chunk) -> Segment { Segment { number, pack: no_blocks(), rest: rest.clone() } }
+fn Segment.of(number: u64, rest: engine.Chunk) -> Segment { Segment { number, pack: no_blocks(), rest: rest.clone() } }
 
 priv fn no_blocks() -> engine.Packed { engine.Packed { data: std.bytes.Bytes.new(), index: std.bytes.Bytes.new() } }
 
@@ -59,31 +63,53 @@ pub struct Job { rows: engine.Batch, id: Option<engine.BatchId>, reply: std.sync
 
 /// `index_len` says whether anything is sealed: blocks whose columns are all constant take no data.
 priv fn load_sealed(dir: str, data_len: u64, index_len: u64, past: engine.Past, props: u64) -> Sealed needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError } {
-    if index_len == 0 { return Sealed { map: std.ReadMap.empty(), index: std.bytes.Bytes.new() } }
-    let index = engine.read_index(dir, index_len, past, props)?
-    if data_len == 0 { return Sealed { map: std.ReadMap.empty(), index } }
+    let index = if index_len == 0 { std.bytes.Bytes.new() } else { engine.read_index(dir, index_len, past, props)? }
+    let first = if data_len > 0 { map_data(dir)? } else { std.ReadMap.empty() }
+    let spare = Vec.new_linear<std.ReadMap>()
+    spare.push_linear(move first)
+    Sealed { dir: dir.clone(), data: data_len > 0, index, spare: move spare }
+}
+
+priv fn map_data(dir: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open("${dir}/data.pak", std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    Sealed { map: std.sys.Fs.mmap_ro_fd(fd)?, index }
+    std.sys.Fs.mmap_ro_fd(fd)?
+}
+
+priv fn close_map(move m: std.ReadMap) { let _ = try std.ReadMap.close(move m) }
+
+/// A mapping for one query, to be given back with `return_map`.
+priv fn borrow_map(s: std.sync.Shared<std.sync.Mutex<Sealed>>) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (found, dir) = std.sync.Shared.with_mutex(s, |mut x: Sealed| -> (Option<std.ReadMap>, str) {
+        if !x.data { return (.Some(std.ReadMap.empty()), "") }
+        (match (try x.spare.pop_linear()) { .Ok(m) => .Some(move m), .Err(_) => .None }, x.dir.clone())
+    })
+    match move found { .Some(m) => move m, .None => map_data(dir)? }
+}
+
+priv fn return_map(s: std.sync.Shared<std.sync.Mutex<Sealed>>, move m: std.ReadMap) {
+    // Without data there are only empty ones, which `borrow_map` makes each time.
+    std.sync.Shared.with_mutex(s, |mut x: Sealed| { if x.data { x.spare.push_linear(move m) } else { close_map(move m) } })
 }
 
 priv fn close_sealed(move s: std.sync.Shared<std.sync.Mutex<Sealed>>) {
     std.sync.Shared.release_mutex_with(move s, |move x: Sealed| {
-        let Sealed { map, index: _ } = move x
-        let _ = try std.ReadMap.close(move map)
+        let Sealed { dir: _, data: _, index: _, spare } = move x
+        Vec.drain_with<std.ReadMap>(move spare) { move m => close_map(move m) }
     })
 }
 
 pub fn Live.of(db: engine.Db) -> Live needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError } {
     Live {
-        sealed: std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs.data_len, db.packs.index_len, db.past, db.dict.names.len())?), segs: [Segment.of(db.epoch, db.mem)], 
+        sealed: std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs.data_len, db.packs.index_len, db.past, db.dict.names.len())?), segs: [Segment.of(db.epoch, db.mem)], props: db.dict.names.len(),
         dict: std.sync.Shared.new_mutex<engine.Dict>(db.dict.clone()), fresh: std.bytes.Bytes.new(),
-        stats: Stats { rows: db.rows(), batches: 0, flushes: 0, duplicates: 0 },
+        stats: Stats { rows: db.rows(), batches: 0, flushes: 0, duplicates: 0 }, words: std.sync.Shared.new_atomic<u64>(0),
     }
 }
 
 pub fn Live.close(move l: Live) {
-    let Live { sealed, segs: _, dict, fresh: _, stats: _ } = move l
+    let Live { sealed, segs: _, props: _, dict, fresh: _, stats: _, words } = move l
+    std.sync.Shared.release_atomic(move words)
     std.sync.Shared.release_mutex(move dict)
     close_sealed(move sealed)
 }
@@ -207,31 +233,90 @@ priv fn store(mut db: engine.Db, rows: engine.Chunk, ids: Vec<engine.BatchId>, l
     })
 }
 
-/// A query that can't be answered, with the reason.
-@derive(Show) pub struct QueryError { what: str }
+/// A query that can't be answered, with the reason. It is the server's fault if `ours`.
+@derive(Show) pub struct QueryError { what: str, ours: bool }
 
 /// As `q`: `text` is an analytics command.
 pub const ANALYZE: u64 = 255
 
-/// Answers over every row durable at this moment: hand-written query `q`, or `text` as SQL if `q` is
-/// 0, or as an analytics command if it is `ANALYZE`.
-pub fn query(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> str needs { std.tasks.Tasks } fails { QueryError } {
-    let dict = std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Mutex<engine.Dict>> { l.dict.share() })
-    defer std.sync.Shared.release_mutex(move dict)
-    let (ok, out) = std.sync.Shared.with_mutex(dict, |mut d: engine.Dict| -> (bool, str) { look(live, mut d, q, text) })
-    if !ok { fail QueryError { what: out } }
-    out
+/// The durable rows at one moment. `raw` of them aren't in blocks yet.
+struct Snapshot { sealed: std.sync.Shared<std.sync.Mutex<Sealed>>, segs: Vec<Segment>, props: u64, raw: u64 }
+
+/// Without `data`, the segments have only their index.
+priv fn Snapshot.of(mut l: Live, data: bool) -> Snapshot {
+    let raw: u64 = 0
+    for i in 0..l.segs.len() { raw = raw + l.segs[i].rest.kind.len() }
+    let segs = Vec.new<Segment>()
+    if data { segs = l.segs.clone() }
+    else { for i in 0..l.segs.len() { segs.push(Segment { number: l.segs[i].number, pack: engine.Packed { data: std.bytes.Bytes.new(), index: l.segs[i].pack.index.clone() }, rest: engine.empty_chunk() }) } }
+    Snapshot { sealed: l.sealed.share(), segs, props: l.props, raw }
 }
 
-/// `query` once it is its turn: whether it worked, and the answer or the reason.
-priv fn look(live: std.sync.Shared<std.sync.Mutex<Live>>, mut dict: engine.Dict, q: u64, text: str) -> (bool, str) needs { std.tasks.Tasks } {
-    // The rows and the texts they need have to be taken in one step.
-    let (sealed, segs, fresh) = std.sync.Shared.with_mutex(live, |mut l: Live| -> (std.sync.Shared<std.sync.Mutex<Sealed>>, Vec<Segment>, std.bytes.Bytes) {
-        (l.sealed.share(), l.segs.clone(), std.mem.replace(mut l.fresh, std.bytes.Bytes.new()))
+/// The rows durable at this moment and, if `q` is `ANALYZE`, the command in `text` or what is wrong with it.
+priv fn look(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str, data: bool) -> (Snapshot, Result<Option<engine.Question>, str>) {
+    if q != ANALYZE { return (std.sync.Shared.with_mutex(live, |mut l: Live| -> Snapshot { Snapshot.of(mut l, data) }), .Ok(.None)) }
+    let dict = std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Mutex<engine.Dict>> { l.dict.share() })
+    defer std.sync.Shared.release_mutex(move dict)
+    // The rows and the texts they need are taken in one step. The lock on `dict` is held until the new
+    // texts are in it, or another query could see rows that need them first.
+    std.sync.Shared.with_mutex(dict, |mut d: engine.Dict| -> (Snapshot, Result<Option<engine.Question>, str>) {
+        let (snap, fresh) = std.sync.Shared.with_mutex(live, |mut l: Live| -> (Snapshot, std.bytes.Bytes) {
+            (Snapshot.of(mut l, data), std.mem.replace(mut l.fresh, std.bytes.Bytes.new()))
+        })
+        let _ = engine.load_texts(mut d, fresh)
+        (move snap, try { .Ok(.Some(engine.read_question(text, d)?)) } catch { engine.AnalyticsError { what } => .Err(what) })
     })
-    let _ = engine.load_texts(mut dict, fresh)
-    let props = dict.names.len()
+}
+
+/// Answers over every row durable at this moment: hand-written query `q`, or `text` as SQL if `q` is
+/// 0, or as an analytics command if it is `ANALYZE`. Any number of these can run at once.
+pub fn query(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { QueryError } {
+    let (snap, read) = look(live, q, text, true)
+    match read {
+        .Ok(.Some(question)) => over(live, move snap, { t => try { .Ok(engine.run_question(t, question)?) } catch { engine.AnalyticsError { what } => .Err(what) } })?,
+        .Ok(.None) => {
+            let words = std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Atomic<u64>> { l.words.share() })
+            defer std.sync.Shared.release_atomic(move words)
+            over(live, move snap, { t => if q > 0 { .Ok(engine.answer(t, q)) } else { try { .Ok(engine.run_sql_beside(t, text, words)?) } catch { engine.SqlError { what } => .Err(what) } } })?
+        }
+        .Err(what) => { let Snapshot { sealed, .. } = move snap; close_sealed(move sealed); fail QueryError { what, ours: false } }
+    }
+}
+
+/// About how many rows `query` would look at with the same arguments; 0 if it would be refused.
+pub fn rows_for(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> u64 {
+    let (snap, read) = look(live, q, text, false)
+    let Snapshot { sealed, segs, props, raw } = move snap
     defer close_sealed(move sealed)
+    let index = std.sync.Shared.with_mutex(sealed, |mut s: Sealed| -> std.bytes.Bytes { s.index.clone() })
+    for g in segs { index.push_bytes(g.pack.index) }
+    let none = std.bytes.Bytes.new()
+    let t = engine.table_with_props(none, index, index.len() / engine.entry_len(props), none, props)
+    // Whatever the question, it packs the rows that came since the last one.
+    raw + (match read {
+        .Ok(.Some(question)) => engine.question_rows(t, question),
+        .Ok(.None) => if q > 0 { engine.answer_rows(t, q) } else { engine.sql_rows(t, text) },
+        .Err(_) => 0u64,
+    })
+}
+
+/// Runs `f` over the rows of `snap`.
+priv fn over(live: std.sync.Shared<std.sync.Mutex<Live>>, move snap: Snapshot, f: |engine.Table| -> Result<str, str>) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { QueryError } {
+    let Snapshot { sealed, segs, props, raw: _ } = move snap
+    defer close_sealed(move sealed)
+    let tail = pack_tail(live, segs, props)
+    let map = borrow_map(sealed) catch { std.sys.IoError { .. } => fail QueryError { what: "can't read the database now", ours: true } }
+    defer return_map(sealed, move map)
+    let at: u64 = 0
+    let index = std.bytes.Bytes.new()
+    std.sync.Shared.with_mutex(sealed, |mut s: Sealed| { index = s.index.clone() })
+    at = index.len() / engine.entry_len(props)
+    index.push_bytes(tail.index)
+    match f(engine.table_with_props(map.view_of(), index, at, tail.data, props)) { .Ok(x) => x, .Err(what) => fail QueryError { ours: what == engine.CROWDED, what } }
+}
+
+/// The rows that aren't sealed yet, as blocks.
+priv fn pack_tail(live: std.sync.Shared<std.sync.Mutex<Live>>, segs: Vec<Segment>, props: u64) -> engine.Packed needs { std.tasks.Tasks } {
     let tail = no_blocks()
     for g in segs {
         let had = g.pack.index.len()
@@ -251,13 +336,5 @@ priv fn look(live: std.sync.Shared<std.sync.Mutex<Live>>, mut dict: engine.Dict,
         }
         if full < n { add_blocks(mut tail, pack(engine.slice_rows(g.rest, full, n)), props) }
     }
-    std.sync.Shared.with_mutex(sealed, |mut s: Sealed| -> (bool, str) {
-        let index = std.bytes.Bytes.with_capacity(s.index.len() + tail.index.len())
-        index.push_bytes(s.index)
-        index.push_bytes(tail.index)
-        let t = engine.table_with_props(s.map.view_of(), index, s.index.len() / engine.entry_len(props), tail.data, props)
-        if q == ANALYZE { return try { (true, engine.run_analytics_with(t, dict, text)?) } catch { engine.AnalyticsError { what } => (false, what) } }
-        if q > 0 { return (true, engine.answer(t, q)) }
-        try { (true, engine.run_sql(t, text)?) } catch { engine.SqlError { what } => (false, what) }
-    })
+    tail
 }

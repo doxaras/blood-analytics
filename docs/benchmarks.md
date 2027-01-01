@@ -53,6 +53,39 @@ seven questions, by 1.3x to 3.3x.
 Run it with `sh setup.sh --with-clickhouse && python3 -I bench/analytics.py`, and add `2000000 90 9 spread` for the second table
 or `2000000 90 7 mobile` for the third.
 
+## Many clients at once
+
+The same Mac, data and eight questions. Each client asks one question after another, at random, for six seconds, and checks every
+answer. ClickHouse uses its fastest formulation of each, with its default threads per query, with 4 and with 1; the table shows
+the best of the three in each cell.
+
+| Clients | Answers/s, Blood | ClickHouse | Slowest 1%, ms, Blood | ClickHouse |
+|---|---|---|---|---|
+| 1 | 39 | 23 | 51 | 94 |
+| 8 | 63 | 26 | 216 | 569 |
+| 32 | 61 | 27 | 644 | 2,118 |
+| 64 | 59 | 25 | 1,215 | 3,973 |
+
+From 8 clients on, more of them only wait longer. Each figure comes from one run of six seconds, so the slowest 1% is only a
+few answers: about four of 360 for Blood with 64 clients. A small question, events and users of the last day, in ms:
+
+| | Alone, median | Slowest 1% | Beside 8 clients, median | Slowest 1% |
+|---|---|---|---|---|
+| Blood | 5.1 | 7.1 | 3.0 | 15.4 |
+| ClickHouse | 2.8 | 3.2 | 9.0 | 33.4 |
+| ClickHouse, 1 thread per query | 7.0 | 8.2 | 8.3 | 8.8 |
+
+ClickHouse is faster on it alone, and with one thread per query its slowest answers beside others are faster too. Blood takes longer alone
+than beside others; perhaps its worker threads fall asleep in between, but that wasn't examined.
+
+Two things favour Blood here. It keeps places free for small questions, while ClickHouse ran without query priorities or a limit on
+running queries, which it also has. And ClickHouse's formulations were chosen for speed on an idle machine; others might do better in a crowd.
+
+Peak memory was 448 MB for Blood and 8,367 MB for ClickHouse, which ran all three settings and had little reason to save.
+Blood's figure leaves out the pages of its data file that the system keeps in memory.
+
+Run it with `python3 -I bench/analytics.py 2000000 90 7 together`. The [output](results/mac-m4pro_together.txt) has every setting.
+
 ## On Linux servers
 
 Measured on 1 January 2027 on two AWS machines with 16 virtual CPUs and 32 GB, Ubuntu 24.04 and Clang 18. One was a c7i.4xlarge (Intel Xeon
@@ -125,6 +158,7 @@ python3 -I bench/crash.py 400                                               # ki
 python3 -I bench/ingest.py                                                  # durable ingest speed, one writer
 python3 -I bench/crash_serve.py 200                                         # kill -9 the server under load
 python3 -I bench/crash_props.py 40                                          # the same for events with properties
+python3 -I bench/crowd.py 60                                                # ask while others insert; checks every answer
 python3 -I bench/crash_change.py 40                                         # kill while packing, then change properties
 python3 -I bench/serve.py                                                   # HTTP, against a ClickHouse server
 python3 -I bench/sql.py 2 3                                                 # 28 SQL queries: check answers, then time
@@ -230,8 +264,7 @@ Queries over HTTP, 5M rows that had just been inserted, median ms, alone and whi
 The same test fails on a build that ignores the keys. A real disk was filled up: the server stopped, and after a restart
 with more room the clients finished with exactly the right rows.
 
-**Limits:** blocks are never merged, so late events make time filters skip less; `ids.pak` only grows; queries run one at a
-time; an insert without a key can be duplicated by a retry; only the full check verifies block checksums, not every query.
+**Limits:** blocks are never merged, so late events make time filters skip less; `ids.pak` only grows; an insert without a key can be duplicated by a retry; only the full check verifies block checksums, not every query.
 
 ## SQL (stage 5)
 
