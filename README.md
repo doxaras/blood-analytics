@@ -13,6 +13,9 @@ an HTTP server, a SQL subset and a live terminal dashboard.
 of up to 16 ClickHouse variants, on Linux with Intel and ARM processors and on a Mac: 1.1 to 6 times faster, with the same answers. On general SQL it is mixed:
 of 28 queries over 100M rows, Blood was faster on 23 on the Intel server and on 19 on the ARM one.
 
+It answers up to twelve questions at once. With 64 clients asking, it gave 2.3 times as many answers per second as ClickHouse,
+measured on a Mac.
+
 It is a showcase for the language, not a product: Blood is pre-alpha, and the server has no authentication and listens
 on 127.0.0.1 only.
 
