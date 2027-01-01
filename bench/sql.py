@@ -28,3 +28,4 @@ print(f"median ms over {rounds * runs} runs\n{'':4}{'hand':>8}{'SQL':>8}{'CH LZ4
 for i, q in enumerate(qs):
     m = {e: st.median(v[i]) if v[i] else float("nan") for e, v in T.items()}; best = min(m["lz4"], m["tuned"], m["raw"])
     print(f"{labels[i]:4}{m['hand']:8.1f}{m['sql']:8.1f}{m['lz4']:9.1f}{m['tuned']:8.1f}{m['raw']:8.1f}{best / m['sql']:7.1f}x  {q[:70]}")
+sys.exit(not all(ok))

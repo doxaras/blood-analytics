@@ -4,11 +4,13 @@ cd "$(dirname "$0")/.." || exit 1
 users=${1:-200000}; days=${2:-90}
 mkdir -p .data; dir=$(mktemp -d .data/demo-XXXXXX)
 trap 'rm -rf "$dir"' EXIT
+# Small Linux systems come without `column`.
+table() { if command -v column >/dev/null; then column -t -s "$(printf '\t')"; else cat; fi; }
 out/engine story "$dir" "$users" "$days" || exit 1
 while IFS= read -r q; do
   printf '\n\033[1m> %s\033[0m\n' "$q"
   start=$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
-  out/engine analytics "$dir" "$q" | column -t -s "$(printf '\t')"
+  out/engine analytics "$dir" "$q" | table
   end=$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
   echo "($((end - start)) ms)"
 done <<'QUERIES'

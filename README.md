@@ -1,5 +1,7 @@
 # blood-analytics
 
+[![tests](https://github.com/doxaras/blood-analytics/actions/workflows/test.yml/badge.svg)](https://github.com/doxaras/blood-analytics/actions/workflows/test.yml)
+
 A columnar analytics database written from scratch in [Blood](https://github.com/anomalyco/blood) 0.0.28, with product
 analytics built in: funnels, retention, sessions, paths, RFM and user segments. Compressed storage, crash-safe writes,
 an HTTP server, a SQL subset and a terminal dashboard, measured against ClickHouse.
@@ -10,11 +12,16 @@ on 127.0.0.1 only.
 ## Try it
 
 ```sh
-sh setup.sh              # downloads Blood into .tools, runs the tests, builds (needs Clang 16+)
+sh setup.sh              # downloads Blood into .tools, runs the tests, builds
 bash bench/demo.sh       # makes up 200,000 users' journeys and runs every analysis on them
 ```
 
-Developed and tested on Apple Silicon macOS. Linux is untested.
+Runs on Linux (x86-64 and arm64) and on Apple Silicon macOS. It needs Clang: `apt install clang curl` on Ubuntu 24.04, the Xcode
+Command Line Tools on macOS. The scripts in `bench/` need Python 3.
+
+Every push is tested on all three: the unit tests, `kill -9` under load, hostile requests, and the same answers as ClickHouse. The
+files are the same on each, byte for byte. All speeds on this page were measured on a Mac; on Linux only the answers were
+compared, not the times.
 
 ## What it shows about Blood
 

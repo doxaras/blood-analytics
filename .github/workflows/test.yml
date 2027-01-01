@@ -1,0 +1,49 @@
+name: tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Blood and ClickHouse. setup.sh checks what it downloads, and pins both.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools
+          key: tools-${{ matrix.os }}-${{ hashFiles('setup.sh') }}
+      - name: Unit tests and build
+        run: sh setup.sh --with-clickhouse
+      - name: Kill the server and the writer under load
+        run: |
+          python3 -I bench/crash.py 40
+          python3 -I bench/crash_serve.py 15
+          python3 -I bench/crash_props.py 15
+          python3 -I bench/crash_change.py 15
+      - name: Broken and hostile requests
+        run: python3 -I bench/garbage.py
+      # Only the answers matter here: shared machines are no place to measure speed.
+      - name: Same answers as ClickHouse
+        run: |
+          for how in "" spread mobile "spread mobile"; do python3 -I bench/analytics.py 20000 60 1 $how; done
+          python3 -I bench/fuzz_sql.py 1000 ${{ github.run_number }}
+          bash bench/load.sh 2000000 >/dev/null
+          python3 -I bench/compare.py 1 1
+          python3 -I bench/sql.py 1 1
+      - name: Same files on every machine
+        run: sh bench/same_files.sh
+      - name: Demo
+        run: bash bench/demo.sh 20000 60

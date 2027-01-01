@@ -1,6 +1,7 @@
 #!/bin/sh
 # sh setup.sh [--with-clickhouse]: downloads Blood 0.0.28 into .tools, runs the tests and builds everything.
-# ClickHouse (163 MB, 770 MB unpacked, Apple Silicon only here) is needed just for the scripts that compare against it.
+# Needs Clang: Xcode Command Line Tools on macOS, `apt install clang curl` on Ubuntu 24.04.
+# ClickHouse (about 200 MB, 770 MB unpacked) is needed just for the scripts that compare against it.
 # Everything stays in this folder. Needs internet access.
 set -eu
 cd "$(dirname "$0")"; P=$(pwd)
@@ -13,12 +14,19 @@ if [ ! -x .tools/home/.blood/bin/blood ]; then
   env -i HOME="$P/.tools/home" TMPDIR="$P/.tools/home/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin sh .tools/install.sh --version 0.0.28
 fi
 if [ "${1:-}" = --with-clickhouse ] && [ ! -x .tools/clickhouse/clickhouse ]; then
-  [ "$(uname -sm)" = "Darwin arm64" ] || { echo "put ClickHouse 26.12.13.5 for this machine at .tools/clickhouse/clickhouse yourself" >&2; exit 1; }
+  U=https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.13.5-stable; T=clickhouse-common-static-26.12.13.5
+  case "$(uname -sm)" in
+    "Darwin arm64") F=clickhouse-macos-aarch64; H=cfbb307d4f1883a91f155d2db972f3a9b99e80bb9a6b0530a3b9d49b3d26e51e ;;
+    "Linux aarch64") F=$T-arm64.tgz; H=6784b9344c5478add9edf405367323dc56ae3f982fff74987d6dd83b9feb6f45 ;;
+    "Linux x86_64") F=$T-amd64.tgz; H=53ebeb759bbcc8d94ffe6bb3e61acc38168600bfff43e645ec90b7a4fe480773 ;;
+    *) echo "put ClickHouse 26.12.13.5 for this machine at .tools/clickhouse/clickhouse yourself" >&2; exit 1 ;;
+  esac
   echo "== downloading ClickHouse 26.12.13.5"; mkdir -p .tools/clickhouse
-  curl -fL -o .tools/clickhouse/download https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.13.5-stable/clickhouse-macos-aarch64
-  check cfbb307d4f1883a91f155d2db972f3a9b99e80bb9a6b0530a3b9d49b3d26e51e .tools/clickhouse/download || { echo "ClickHouse is not the expected file" >&2; exit 1; }
+  curl -fL -o .tools/clickhouse/download "$U/$F"
+  check $H .tools/clickhouse/download || { echo "ClickHouse is not the expected file" >&2; exit 1; }
+  case $F in *.tgz) tar xzf .tools/clickhouse/download -C .tools/clickhouse "$T/usr/bin/clickhouse"; mv ".tools/clickhouse/$T/usr/bin/clickhouse" .tools/clickhouse/download; rm -r ".tools/clickhouse/$T" ;; esac
   chmod +x .tools/clickhouse/download
-  # It unpacks itself on first use, which fails if several copies start at once. Do it now.
+  # It may unpack itself on first use, which fails if several copies start at once. Do it now.
   .tools/clickhouse/download local -q "SELECT 1" >/dev/null 2>&1 || true
   [ "$(.tools/clickhouse/download local -q "SELECT 1")" = 1 ] || { echo "ClickHouse does not run" >&2; exit 1; }
   mv .tools/clickhouse/download .tools/clickhouse/clickhouse

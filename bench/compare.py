@@ -27,3 +27,4 @@ print(f"median ms over {rounds * runs} hot runs (min in brackets)\n{'':4}{'Blood
 for i, q in enumerate(qs):
     m = [st.median(T[e][i]) for e in T]
     print(f"Q{i+1:<3}" + "".join(f"{x:>9.1f} ({min(T[e][i]):.1f})" for x, e in zip(m, T)) + f"   {min(m[1:])/m[0]:.1f}x  {q[:45]}")
+sys.exit(bool(bad))
