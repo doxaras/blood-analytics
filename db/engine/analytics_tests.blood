@@ -717,3 +717,47 @@ test "properties: neither ties nor arrival order change an answer, over several 
         assert got.contains("\n${buyers.len()}\t${someone.len()}\t") && got.ends_with("\t${paid}\n")
     }
 }
+
+/// Says "cancelled" from the `after`th time it is asked.
+layer CancelAfter(after: u64, asked: std.sync.Shared<std.sync.Atomic<u64>>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn is_cancelled(_token: std.tasks.CancelToken) -> bool { asked.with { a => a.fetch_add(1, std.sync.Ordering.SeqCst) >= after } }
+    ..
+}
+
+test "a query can be cancelled at any block without a crash" {
+    let b = mobile(gen_journeys(20000, 60, 7))
+    let d = Dict.new(Vec.new<str>())
+    for s in MOBILE { d.names.push(s.clone()); d.texts.push(Map.new<str, u32>()); d.texts[d.texts.len() - 1].insert("", 0) }
+    let fresh = std.bytes.Bytes.new()
+    let c = sort_rows(translate(mut d, b, mut fresh) ?? empty_chunk())
+    let pk = encode(c, 0)
+    let t = table_with_props(pk.data, pk.index, pk.index.len() / entry_len(MOBILE.len()), pk.data, MOBILE.len())
+    let asks = ["report events,users,buyers,revenue by month", "report events,users by platform", "report events,sessions by day", "funnel view>cart>purchase within=1d by platform", "funnel view>cart where spent >= 20000",
+        "retention period=week periods=6 first=signup", "retention period=day periods=3 by platform", "sessions platform=ios", "paths top=8", "rfm", "segment did cart >= 2 in 30d and not did purchase in 30d"]
+    let sql = ["SELECT count() FROM events", "SELECT kind, count(), uniqExact(user), quantileExact(0.5)(price) FROM events GROUP BY kind ORDER BY kind", "SELECT user, count() AS c, sum(price) FROM events GROUP BY user ORDER BY c DESC, user LIMIT 10",
+        "SELECT user * 1000003 + ts AS g, uniqExact(price) FROM events GROUP BY g ORDER BY g LIMIT 5", "SELECT ts, user FROM events ORDER BY ts DESC LIMIT 10", "SELECT ts FROM events WHERE price = 5 LIMIT 3"]
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    let seq = std.sync.Ordering.SeqCst
+    provide { std.tasks.PoolTasks } {
+        for i in 0..asks.len() + sql.len() + 8 {
+            // How often it looks when nobody cancels.
+            asked.with { a => a.store(0, seq) }
+            let whole = provide { CancelAfter(std.u64.MAX, asked) } { any_query(t, d, asks, sql, i) }
+            let looks = asked.with { a => a.load(seq) }
+            assert looks > 0
+            assert !whole.starts_with("!")
+            for k in 0..std.num.min(looks, 40) {
+                asked.with { a => a.store(0, seq) }
+                provide { CancelAfter(k * looks / std.num.min(looks, 40), asked) } { let _ = any_query(t, d, asks, sql, i); assert stopped() }
+            }
+        }
+    }
+}
+
+priv fn any_query(t: Table, d: Dict, asks: [str], sql: [str], i: u64) -> str needs { std.tasks.Tasks } {
+    if i < asks.len() { return say_with(t, d, asks[i]) }
+    let j = i - asks.len()
+    if j < sql.len() { return run_sql(t, sql[j]) catch { SqlError { what } => "! ${what}" } }
+    answer(t, j - sql.len() + 1)
+}

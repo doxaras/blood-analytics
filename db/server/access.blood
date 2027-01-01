@@ -1,0 +1,50 @@
+namespace server
+
+// Who may do what. Once a database has keys, every request needs one. The file is read again when it
+// is a second old, so that keys can be added and taken away while the server runs.
+
+const REREAD_NS: u64 = 1000000000
+/// "Misdirected request".
+pub const WEB: u16 = 421
+
+/// Nobody gets in if `closed` and `keys` is empty.
+pub struct Access { dir: str, closed: bool, keys: Vec<engine.AccessKey>, due: u64 }
+
+pub fn Access.new(dir: str) -> Access { Access { dir: dir.clone(), closed: false, keys: Vec.new<engine.AccessKey>(), due: 0 } }
+
+/// A file that is damaged or gone keeps everybody out: only a database that never had one is open.
+pub fn Access.reread(mut a: Access) needs { std.sys.Fs } {
+    let found: Option<Option<Vec<engine.AccessKey>>> = try engine.read_keys(a.dir)
+    a.keys = Vec.new<engine.AccessKey>()
+    match found {
+        .Some(.Some(k)) => { a.closed = true; a.keys = k },
+        .Some(.None) => (),
+        .None => { a.closed = true },
+    }
+}
+
+/// The status to refuse a request with, if it must be. `web`: it may come from a web page.
+pub fn Access.refuse(mut a: Access, key: Option<str>, want: engine.Right, web: bool, now: u64) -> Option<u16> needs { std.sys.Fs } {
+    if now >= a.due { a.due = now + REREAD_NS; Access.reread(mut a) }
+    if !a.closed { return if web { .Some(WEB) } else { .None } }
+    let right = engine.right_of(a.keys, key ?? return .Some(401u16)) ?? return .Some(401u16)
+    if engine.Right.covers(right, want) { .None } else { .Some(403u16) }
+}
+
+/// The key in `Authorization: Bearer KEY`.
+pub fn bearer(header: str) -> Option<str> {
+    // Cutting a text inside a character would stop the server, so look at bytes first.
+    let b: [u8] = std.bytes.of_str(header)
+    for c in b { if c >= 128 { return .None } }
+    if b.len() < 8 || header[0..7].lower() != "bearer " { return .None }
+    .Some(header[7..].trim().clone())
+}
+
+/// Whether a request may come from a page in a browser on this machine, which could otherwise use a
+/// database without keys: browsers name the page in `Origin`, or the name it was reached by in `Host`.
+pub fn foreign(origin: Option<str>, host: Option<str>) -> bool {
+    if origin is .Some(_) { return true }
+    let h = (host ?? return false).lower()
+    for s in ["localhost", "127.0.0.1", "[::1]"] { if h == s || h.starts_with("${s}:") { return false } }
+    true
+}

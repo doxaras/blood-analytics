@@ -1,0 +1,68 @@
+namespace server
+
+test "keys: who may do what, and nobody gets in by accident" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/keys-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        // Not a database yet.
+        let early: Option<str> = try engine.add_key(dir, "app", .Read)
+        assert early is .None
+        engine.create(dir, Vec.new<str>())?
+        std.sys.Fs.close_quiet(engine.lock_dir(dir)?)
+        let a = Access.new(dir)
+        let now: u64 = 0
+        // No keys yet: open.
+        assert Access.refuse(mut a, .None, .Write, false, now) is .None
+        assert (Access.refuse(mut a, .Some("made up"), .Read, true, now) ?? 0) == WEB
+        let read = engine.add_key(dir, "dashboard", .Read)?
+        let write = engine.add_key(dir, "app", .Write)?
+        let admin = engine.add_key(dir, "me", .Admin)?
+        // Noticed after a second, without a restart.
+        assert Access.refuse(mut a, .None, .Write, false, now + REREAD_NS - 1) is .None
+        now = now + REREAD_NS
+        assert (Access.refuse(mut a, .None, .Read, false, now) ?? 0) == 401
+        for (key, r, w) in [(read.clone(), 0u16, 403u16), (write.clone(), 403, 0), (admin.clone(), 0, 0), ("ba_", 401, 401), ("", 401, 401), ("${read}0", 401, 401), (read.upper(), 401, 401)] {
+            assert (Access.refuse(mut a, .Some(key.clone()), .Read, false, now) ?? 0) == r
+            assert (Access.refuse(mut a, .Some(key.clone()), .Write, false, now) ?? 0) == w
+        }
+        // With a key, it doesn't matter where the request comes from.
+        assert Access.refuse(mut a, .Some(admin.clone()), .Read, true, now) is .None
+        // The file tells nobody the keys, and its hashes are no keys.
+        let text = std.sys.Fs.read_text("${dir}/KEYS")?
+        for k in [read.clone(), write, admin.clone()] { assert !text.contains(k[3..]) }
+        for k in engine.read_keys(dir)? ?? Vec.new<engine.AccessKey>() { assert (Access.refuse(mut a, .Some(k.hash.clone()), .Read, false, now) ?? 0) == 401 }
+        let twice: Option<str> = try engine.add_key(dir, "app", .Read)
+        assert twice is .None
+        for bad in ["", "two words", "line\nbreak"] { let r: Option<str> = try engine.add_key(dir, bad, .Read); assert r is .None }
+        engine.remove_key(dir, "dashboard")?
+        now = now + REREAD_NS
+        assert (Access.refuse(mut a, .Some(read.clone()), .Read, false, now) ?? 0) == 401
+        assert Access.refuse(mut a, .Some(admin.clone()), .Read, false, now) is .None
+        // The last key gone, the file damaged or gone: closed to all.
+        engine.remove_key(dir, "app")?
+        engine.remove_key(dir, "me")?
+        now = now + REREAD_NS
+        assert (Access.refuse(mut a, .Some(admin.clone()), .Read, false, now) ?? 0) == 401
+        let fresh = Access.new(dir)
+        assert (Access.refuse(mut fresh, .None, .Read, false, 0) ?? 0) == 401
+        for broken in ["", "blood-analytics keys 1", "blood-analytics keys 1\nadmin", "blood-analytics keys 2\n", "${text}x\n", "${text[0..text.len() - 5]}"] {
+            assert engine.parse_keys(broken) is .None
+            std.sys.Fs.write("${dir}/KEYS", std.bytes.of_str(broken))?
+            let b = Access.new(dir)
+            assert (Access.refuse(mut b, .Some(admin.clone()), .Read, false, 0) ?? 0) == 401
+        }
+        std.sys.Fs.remove("${dir}/KEYS")?
+        now = now + REREAD_NS
+        assert (Access.refuse(mut a, .None, .Read, false, now) ?? 0) == 401
+    }
+}
+
+test "the Authorization header" {
+    assert (bearer("Bearer abc") ?? "") == "abc"
+    assert (bearer("bearer  abc ") ?? "") == "abc"
+    for h in ["localhost", "localhost:8123", "127.0.0.1:1", "LOCALHOST:5", "[::1]:80"] { assert !foreign(.None, .Some(h.clone())); assert foreign(.Some("http://localhost"), .Some(h.clone())) }
+    for h in ["evil.example", "localhost.evil.example", "127.0.0.1.evil.example:80", "", "\u{e9}"] { assert foreign(.None, .Some(h.clone())) }
+    assert !foreign(.None, .None)
+    for s in ["", "Bearer", "Bearer ", "Basic abc", "abc", "Bearerabc", "Bearer\u{e9}abc", "B\u{e9}arer abc", "Bearer \u{e9}", "\u{1f600}\u{1f600}\u{1f600}"] { assert bearer(s) is .None || (bearer(s) ?? "") == "" }
+}

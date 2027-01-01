@@ -317,6 +317,7 @@ pub fn Counts.runs(c: Counts, width: u64, distinct: bool) -> Vec<Run> needs { st
     let piece = all / 512 + 1
     let found = std.tasks.par_map_dynamic(numbers(512), 1, { j =>
         let v = Vec.new<Run>()
+        if stopped() { return v }
         let k = std.num.min(j * piece, all)
         let end = std.num.min(k + piece, all)
         while k < end {

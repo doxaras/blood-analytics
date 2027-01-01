@@ -19,7 +19,26 @@ const LARGE_WAITING: u64 = 60
 const SMALL_RUNNING: u64 = 8
 const SMALL_WAITING: u64 = 24
 
-priv layer Routes(): http.Exchange {
+/// The package drops larger answers without a word.
+const MAX_ANSWER: u64 = 67108864
+/// A query may wait and run this long unless `--max-seconds` says otherwise.
+const MAX_SECONDS: u64 = 60
+
+priv layer Routes(access: std.sync.Shared<std.sync.Mutex<Access>>): http.Exchange needs { std.sys.Fs, std.sys.Clock } {
+    /// Comes before the body, so strangers can't send one.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let key: Option<str> = match req.header("Authorization") { .Some(h) => bearer(h), .None => .None }
+        let want: engine.Right = if meta.route_id == INSERT { .Write } else { .Read }
+        let web = foreign(req.header("Origin"), req.header("Host"))
+        let now = std.perf.now_ns()
+        match std.sync.Shared.with_mutex(access, |mut a: Access| -> Option<u16> { Access.refuse(mut a, key, want, web, now) }) {
+            .None => .Proceed,
+            .Some(WEB) => .Reply(http.Response.text(WEB, "without keys, only programs on this machine may ask, by the name localhost, and no web pages\n")),
+            .Some(401) => .Reply(http.Response.text(401u16, "a valid key is needed, as in: Authorization: Bearer KEY\n").with_header("WWW-Authenticate", "Bearer")),
+            .Some(s) => .Reply(http.Response.text(s, "this key may not do that\n")),
+        }
+    }
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add_with_plan(http.Method.Post, "/insert", INSERT, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
         b.add_with_plan(http.Method.Get, "/q/{n}", QUERY, http.BodyPlan.Worker {})?
@@ -75,16 +94,22 @@ priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, names: Vec<str>, 
     }
 }
 
-priv fn respond(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> http.Response needs { std.tasks.Tasks, std.sys.Fs } {
-    try { http.Response.text(200u16, query(live, q, text)?) } catch { QueryError { what, ours } => http.Response.text(if ours { 503u16 } else { 400u16 }, "${what}\n") }
+priv fn respond(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str, deadline: u64) -> http.Response needs { std.tasks.Tasks, std.sys.Fs } {
+    try {
+        let out = provide { Until(deadline) } { query(live, q, text)? }
+        if out.len() > MAX_ANSWER { return http.Response.text(400u16, "the answer is larger than ${MAX_ANSWER / 1048576} MB; ask for fewer rows\n") }
+        http.Response.text(200u16, out)
+    } catch { QueryError { what, status } => http.Response.text(status, "${what}\n") }
 }
 
-priv fn ask(gates: std.sync.Shared<Gates>, live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> http.Response needs { std.tasks.Tasks, std.sys.Fs } {
+priv fn ask(gates: std.sync.Shared<Gates>, live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str, seconds: u64) -> http.Response needs { std.tasks.Tasks, std.sys.Fs } {
+    // Waiting counts too, or a request could take many times as long as it may.
+    let deadline = std.perf.now_ns() + seconds * 1000000000
     let large = rows_for(live, q, text) > LARGE
-    gates.with { g => if large { Gate.pass(g.large, || respond(live, q, text)) } else { Gate.pass(g.small, || respond(live, q, text)) } } ?? http.Response.text(503u16, "too many queries\n")
+    gates.with { g => if large { Gate.pass(g.large, || respond(live, q, text, deadline)) } else { Gate.pass(g.small, || respond(live, q, text, deadline)) } } ?? http.Response.text(503u16, "too many queries\n")
 }
 
-priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>, gates: std.sync.Shared<Gates>, names: Vec<str>, first: u64): http.WorkerHandler
+priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>, gates: std.sync.Shared<Gates>, names: Vec<str>, first: u64, seconds: u64): http.WorkerHandler
     needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -94,18 +119,18 @@ priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mute
                 let q: Option<u64> = try std.num.parse_u64(req.param(0) ?? "")
                 match q {
                     .Some(n) if n >= 1 && n <= 8 => {
-                        ask(gates, live, n, "")
+                        ask(gates, live, n, "", seconds)
                     }
                     _ => http.Response.status(404u16),
                 }
             }
             SQL => {
                 let text = std.bytes.to_str(req.body_bytes()) ?? ""
-                ask(gates, live, 0, text)
+                ask(gates, live, 0, text, seconds)
             }
             ANALYTICS => {
                 let text = std.bytes.to_str(req.body_bytes()) ?? ""
-                ask(gates, live, ANALYZE, text)
+                ask(gates, live, ANALYZE, text, seconds)
             }
             _ => {
                 let s = std.sync.Shared.with_mutex(live, |mut l: Live| -> Stats { l.stats })
@@ -115,11 +140,18 @@ priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mute
     }
 }
 
-priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
+priv fn serve(dir: str, port: u16, listen: std.sys.Ipv4Addr, seconds: u64, need_keys: bool) needs { std.sys.Host, std.tasks.Tasks }
     fails { std.sys.IoError, engine.DbError, http.WorkerLimitExceeded, http.RouteConflict }
 {
     let lock = engine.lock_dir(dir)?
     defer std.sys.Fs.close_quiet(move lock)
+    let access = Access.new(dir)
+    Access.reread(mut access)
+    let local = listen.octets()[0] == 127
+    if (need_keys || !local) && access.keys.len() == 0 { fail engine.DbError { what: "${dir} has no keys, which it needs to be open to others; make one with: engine add-key ${dir} NAME read|write|admin" } }
+    let locked = access.closed
+    let access = std.sync.Shared.new_mutex<Access>(move access)
+    defer std.sync.Shared.release_mutex(move access)
     let db = engine.Db.open(dir, std.u64.MAX)?
     let names = db.dict.names.clone()
     let first = db.past.first
@@ -132,13 +164,14 @@ priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
     })
     let gates = std.sync.Shared.new<Gates>(Gates { large: Gate.new(LARGE_RUNNING, LARGE_WAITING), small: Gate.new(SMALL_RUNNING, SMALL_WAITING) })
     defer std.sync.Shared.release_with(move gates, |move g: Gates| { Gates.close(move g) })
-    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: WORKERS }, workers: WORKERS })?
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: WORKERS }, workers: WORKERS, max_response_bytes: MAX_ANSWER + 65536 })?
     defer pool.release()
     let watch = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { watch.close() ?? () }
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, config: http.Config { max_body: MAX_BODY }, max_conns: 1024 })?
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: listen.bits(), port, config: http.Config { max_body: MAX_BODY, idle_ms: 30000, read_progress_ms: 10000 }, max_conns: 1024 })?
     defer handle.release()
-    std.sys.Stdio.eprintln("server: ${db.rows()} rows, listening on 127.0.0.1:${srv.port()}")
+    std.sys.Stdio.eprintln("server: ${db.rows()} rows, listening on ${listen.text()}:${srv.port()}, ${if locked { "with keys" } else { "open to every program on this machine" }}")
+    if !local { std.sys.Stdio.eprintln("server: keys and data travel unencrypted; put an HTTPS proxy in front") }
     // A task can only be given an owned value through a channel.
     let hand = std.sync.Channel.new<engine.Db>(1)
     defer std.sync.Channel.release(move hand)
@@ -148,14 +181,14 @@ priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
     let done = std.sync.Channel.new<Option<engine.Packs>>(1)
     defer std.sync.Channel.release(move done)
     let broken = std.sync.Atomic.new<bool>(false)
-    provide { Share(gates), http.SseHub.None, Work(jobs, live, gates, names, first) } {
+    provide { Share(gates), http.SseHub.None, Work(jobs, live, gates, names, first, seconds) } {
         scope {
             let committer = fork { if hand.try_recv() is .Ok(mine) { commit_loop(move mine, jobs, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) } }
             let sealer = fork { seal_loop(dir, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) }
             let workers = fork { pool.run() }
             // On every way out: let running requests finish, then the committer.
             defer { pool.close(); workers.join_ok(); jobs.close(); committer.join_ok(); sealer.join_ok() }
-            provide { http.WorkerLane.FromPool(pool), Routes, http.Ticker.None, http.PipeLane.None } { srv.run_on_signals(watch)? }
+            provide { http.WorkerLane.FromPool(pool), Routes(access), http.Ticker.None, http.PipeLane.None } { srv.run_on_signals(watch)? }
         }
     }
     if broken.load(std.sync.Ordering.Acquire) { fail engine.DbError { what: "stopped after a failed write; restart to recover" } }
@@ -164,14 +197,32 @@ priv fn serve(dir: str, port: u16) needs { std.sys.Host, std.tasks.Tasks }
 priv fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks }
     fails { std.sys.IoError, engine.DbError, http.WorkerLimitExceeded, http.RouteConflict, std.Malformed, std.Overflow }
 {
-    if a.len() == 3 && a[0] == "serve" { serve(a[1], std.num.parse_u64(a[2])?.to_u16())?; return }
+    if a.len() >= 3 && a[0] == "serve" {
+        let listen = std.sys.Ipv4Addr.LOCALHOST
+        let seconds = MAX_SECONDS
+        let need_keys = false
+        let i: u64 = 3
+        while i < a.len() {
+            if a[i] == "--need-keys" { need_keys = true; i = i + 1; continue }
+            if i + 1 == a.len() { fail engine.DbError { what: "no option ${a[i]}, or it lacks a value" } }
+            match a[i] {
+                "--listen" => { listen = std.sys.Ipv4Addr.parse(a[i + 1])? },
+                "--max-seconds" => { seconds = std.num.parse_u64(a[i + 1])? },
+                _ => fail engine.DbError { what: "no option ${a[i]}" },
+            }
+            i = i + 2
+        }
+        if seconds < 1 || seconds > 86400 { fail engine.DbError { what: "--max-seconds takes 1 to 86400" } }
+        serve(a[1], std.num.parse_u64(a[2])?.to_u16(), listen, seconds, need_keys)?
+        return
+    }
     if a.len() == 7 && a[0] == "load" {
         load(std.num.parse_u64(a[1])?.to_u16(), a[2], std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?, std.num.parse_u64(a[5])?, std.num.parse_u64(a[6])?)?
         return
     }
     if a.len() == 3 && a[0] == "feed" { feed(std.num.parse_u64(a[1])?.to_u16(), std.num.parse_u64(a[2])?)?; return }
     if a.len() == 3 && a[0] == "check" { check(a[1], std.num.parse_u64(a[2])?)?; return }
-    std.sys.Stdio.eprintln("usage: server serve DIR PORT | load PORT PATH CLIENTS BATCH_ROWS FIRST_BATCH BATCHES | feed PORT ROWS_PER_SECOND | check DIR ROWS")
+    std.sys.Stdio.eprintln("usage: server serve DIR PORT [--listen ADDRESS] [--need-keys] [--max-seconds N] | load PORT PATH CLIENTS BATCH_ROWS FIRST_BATCH BATCHES | feed PORT ROWS_PER_SECOND | check DIR ROWS")
 }
 
 pub fn main() -> u8 {
@@ -183,7 +234,7 @@ pub fn main() -> u8 {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("server: ${kind} on ${path}"); 1u8 },
             engine.DbError { what } => { std.sys.Stdio.eprintln("server: ${what}"); 3u8 },
             http.WorkerLimitExceeded { requested, limit } => { std.sys.Stdio.eprintln("server: ${requested} workers, limit ${limit}"); 1u8 },
-            std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("server: bad number"); 2u8 },
+            std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("server: bad number or address"); 2u8 },
             _ => { std.sys.Stdio.eprintln("server: route conflict"); 1u8 },
         }
     }

@@ -233,8 +233,8 @@ priv fn store(mut db: engine.Db, rows: engine.Chunk, ids: Vec<engine.BatchId>, l
     })
 }
 
-/// A query that can't be answered, with the reason. It is the server's fault if `ours`.
-@derive(Show) pub struct QueryError { what: str, ours: bool }
+/// A query that can't be answered, with the reason and the HTTP status.
+@derive(Show) pub struct QueryError { what: str, status: u16 }
 
 /// As `q`: `text` is an analytics command.
 pub const ANALYZE: u64 = 255
@@ -269,7 +269,8 @@ priv fn look(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str, dat
 }
 
 /// Answers over every row durable at this moment: hand-written query `q`, or `text` as SQL if `q` is
-/// 0, or as an analytics command if it is `ANALYZE`. Any number of these can run at once.
+/// 0, or as an analytics command if it is `ANALYZE`. Any number of these can run at once. It fails
+/// if its task is cancelled, as `Until` does.
 pub fn query(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { QueryError } {
     let (snap, read) = look(live, q, text, true)
     match read {
@@ -279,7 +280,7 @@ pub fn query(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> 
             defer std.sync.Shared.release_atomic(move words)
             over(live, move snap, { t => if q > 0 { .Ok(engine.answer(t, q)) } else { try { .Ok(engine.run_sql_beside(t, text, words)?) } catch { engine.SqlError { what } => .Err(what) } } })?
         }
-        .Err(what) => { let Snapshot { sealed, .. } = move snap; close_sealed(move sealed); fail QueryError { what, ours: false } }
+        .Err(what) => { let Snapshot { sealed, .. } = move snap; close_sealed(move sealed); fail QueryError { what, status: 400 } }
     }
 }
 
@@ -305,14 +306,18 @@ priv fn over(live: std.sync.Shared<std.sync.Mutex<Live>>, move snap: Snapshot, f
     let Snapshot { sealed, segs, props, raw: _ } = move snap
     defer close_sealed(move sealed)
     let tail = pack_tail(live, segs, props)
-    let map = borrow_map(sealed) catch { std.sys.IoError { .. } => fail QueryError { what: "can't read the database now", ours: true } }
+    let map = borrow_map(sealed) catch { std.sys.IoError { .. } => fail QueryError { what: "can't read the database now", status: 503 } }
     defer return_map(sealed, move map)
     let at: u64 = 0
     let index = std.bytes.Bytes.new()
     std.sync.Shared.with_mutex(sealed, |mut s: Sealed| { index = s.index.clone() })
     at = index.len() / engine.entry_len(props)
     index.push_bytes(tail.index)
-    match f(engine.table_with_props(map.view_of(), index, at, tail.data, props)) { .Ok(x) => x, .Err(what) => fail QueryError { ours: what == engine.CROWDED, what } }
+    let t = engine.table_with_props(map.view_of(), index, at, tail.data, props)
+    let out = f(t)
+    // Workers found no more blocks once the time was up, so the answer is incomplete.
+    if engine.stopped() { fail QueryError { what: "stopped, as it took too long", status: 504 } }
+    match out { .Ok(x) => x, .Err(what) => fail QueryError { status: if what == engine.CROWDED { 503 } else { 400 }, what } }
 }
 
 /// The rows that aren't sealed yet, as blocks.

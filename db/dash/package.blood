@@ -4,6 +4,7 @@ Package {
     version: "0.1.0"
     entry: "dash.main"
     deps: [
+        Dep { name: "engine" }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
     ]

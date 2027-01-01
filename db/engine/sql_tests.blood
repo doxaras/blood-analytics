@@ -150,3 +150,22 @@ test "a query alone may have large fixed tables, and too much is not blamed on o
     Room.close(move big)
     assert all.with { a => a.load(std.sync.Ordering.SeqCst) } == 0
 }
+
+test "merging sorted lists is sorting" {
+    provide { std.tasks.PoolTasks } {
+        for (lists, each, range) in [(0u64, 0u64, 1u64), (1, 0, 1), (3, 1, 5), (7, 1000, 10), (128, 2000, 1 << 62)] {
+            let all = Vec.new<Vec<(u64, u64)>>()
+            let flat = Vec.new<(u64, u64)>()
+            let x: u64 = 12345
+            for i in 0..lists {
+                let v = Vec.new<(u64, u64)>()
+                for j in 0..(if i % 3 == 2 { 0u64 } else { each }) { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); v.push(((x >> 1) % range, j)) }
+                v.sort()
+                for y in v { flat.push(y) }
+                all.push(v)
+            }
+            flat.sort()
+            assert merge_sorted(all) == flat
+        }
+    }
+}

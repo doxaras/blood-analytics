@@ -46,6 +46,11 @@ test "no query sees a row before the text it needs, and mappings don't pile up" 
         let all = query(live, ANALYZE, "report events by version")?
         assert all.split("\n").len() == 4003
         for _ in 0..50u64 { let _ = query(live, ANALYZE, "metrics")? }
+        // Once the time is up, half an answer is no answer.
+        for (q, text) in [(ANALYZE, "report events by version"), (0u64, "SELECT count() FROM events"), (1, "")] {
+            let status = provide { Until(0) } { try { let _ = query(live, q, text)?; 200u16 } catch { QueryError { status, .. } => status } }
+            assert status == 504
+        }
         let spare = std.sync.Shared.with_mutex(live, |mut l: Live| -> u64 { std.sync.Shared.with_mutex(l.sealed, |mut s: Sealed| -> u64 { s.spare.len_linear() }) })
         assert spare == 0
     }

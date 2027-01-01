@@ -1,0 +1,104 @@
+namespace engine
+
+// Access keys. A key is 32 random bytes, so its SHA-256 is enough to recognise it and tells nobody
+// what it is. `KEYS` in the database directory has one line per key: what it may do, hash and name.
+
+const KEYS_HEAD: str = "blood-analytics keys 1"
+const KEY_START: str = "ba_"
+const MAX_KEYS: u64 = 1000
+
+@derive(Copy, std.Eq) pub enum Right { Read, Write, Admin }
+
+pub struct AccessKey { right: Right, hash: str, name: str }
+
+pub fn Right.parse(s: str) -> Option<Right> { match s { "read" => .Some(.Read), "write" => .Some(.Write), "admin" => .Some(.Admin), _ => .None } }
+pub fn Right.text(r: Right) -> str { match r { .Read => "read", .Write => "write", .Admin => "admin" } }
+/// Whether a key with the right `has` may do what needs `want`.
+pub fn Right.covers(has: Right, want: Right) -> bool { has is .Admin || has == want }
+
+priv fn hash_key(key: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key))) }
+
+priv fn good_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    for c in std.bytes.of_str(s) { if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95 || c == 46) { return false } }
+    true
+}
+
+/// `None` unless every line makes sense: a damaged file must not let anybody in.
+pub fn parse_keys(text: str) -> Option<Vec<AccessKey>> {
+    let out = Vec.new<AccessKey>()
+    if !text.ends_with("\n") { return .None }
+    let lines = text.split("\n")
+    if lines[0] != KEYS_HEAD { return .None }
+    for i in 1..lines.len() - 1 {
+        let w = lines[i].split(" ")
+        if w.len() != 3 || w[1].len() != 64 || !good_name(w[2]) { return .None }
+        out.push(AccessKey { right: Right.parse(w[0])?, hash: w[1].clone(), name: w[2].clone() })
+    }
+    .Some(out)
+}
+
+priv fn write_keys(keys: Vec<AccessKey>) -> str {
+    let o = "${KEYS_HEAD}\n"
+    for k in keys { o.push("${Right.text(k.right)} ${k.hash} ${k.name}\n") }
+    o
+}
+
+/// The database's keys, or `None` if it never had any.
+pub fn read_keys(dir: str) -> Option<Vec<AccessKey>> needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    if !std.sys.Fs.exists("${dir}/KEYS")? { return .None }
+    let raw = std.sys.Fs.read("${dir}/KEYS")?
+    .Some(parse_keys(std.bytes.to_str(raw) ?? "") ?? fail DbError { what: "${dir}/KEYS is damaged" })
+}
+
+/// What `key` may do.
+pub fn right_of(keys: Vec<AccessKey>, key: str) -> Option<Right> {
+    let h = hash_key(key)
+    for k in keys { if k.hash == h { return .Some(k.right) } }
+    .None
+}
+
+priv fn save_keys(dir: str, keys: Vec<AccessKey>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = write_keys(keys)
+    // Only for the owner. One left behind by a crash could have other rights.
+    if std.sys.Fs.exists("${dir}/KEYS.next")? { std.sys.Fs.remove("${dir}/KEYS.next")? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${dir}/KEYS.next"), std.sys.OpenHow.CreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    std.sys.Fs.rename("${dir}/KEYS.next", "${dir}/KEYS")?
+    sync_dir(dir)?
+}
+
+/// Makes a key and returns it. It can't be shown again. A server that has the database open notices.
+pub fn add_key(dir: str, name: str, right: Right) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, DbError } {
+    if !good_name(name) { fail DbError { what: "a key's name has 1 to 64 letters, digits, '-', '_' or '.'" } }
+    let lock = lock_keys(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let keys = read_keys(dir)? ?? Vec.new<AccessKey>()
+    for k in keys { if k.name == name { fail DbError { what: "there is a key '${name}' already" } } }
+    if keys.len() >= MAX_KEYS { fail DbError { what: "there can be ${MAX_KEYS} keys at most" } }
+    let key = "${KEY_START}${std.enc.hex_str(std.sys.Random.bytes(32)?)}"
+    keys.push(AccessKey { right, hash: hash_key(key), name: name.clone() })
+    save_keys(dir, keys)?
+    key
+}
+
+/// The file stays when its last key goes, so that the database doesn't become open to all.
+pub fn remove_key(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    let lock = lock_keys(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let old = read_keys(dir)? ?? Vec.new<AccessKey>()
+    let keys = Vec.new<AccessKey>()
+    for k in old { if k.name != name { keys.push(k.clone()) } }
+    if keys.len() == old.len() { fail DbError { what: "there is no key '${name}'" } }
+    save_keys(dir, keys)?
+}
+
+/// The header line for the key in the environment variable ANALYTICS_KEY, for programs that ask a server.
+pub fn key_line() -> str needs { std.sys.Env } {
+    let key = (std.sys.Env.var("ANALYTICS_KEY") ?? "").trim().clone()
+    // Anything else could end the line early.
+    for c in std.bytes.of_str(key) { if c <= 32 || c >= 127 { return "" } }
+    if key.len() == 0 { "" } else { "Authorization: Bearer ${key}\r\n" }
+}

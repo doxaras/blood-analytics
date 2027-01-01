@@ -227,7 +227,7 @@ writes a finished part per insert.
 
 `POST /insert` takes rows in ClickHouse's RowBinary layout (ts, user, kind, country, dur, price, then any properties; 8 MiB at most) and
 answers once they are flushed to the drive. `GET /q/1` to `/q/8` run the queries, `GET /stats` counts. It listens on
-127.0.0.1 only and has no authentication.
+127.0.0.1 unless told otherwise, and can ask for [access keys](../README.md#access).
 
 - **Shared flushes:** one task logs everything that is waiting as one record, so 64 clients cost one or two flushes.
 - **Safe retries:** send an `Idempotency-Key` header. The key is stored in the same log record as the rows, and at least

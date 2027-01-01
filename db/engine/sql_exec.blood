@@ -544,6 +544,7 @@ priv fn side_values(e: Exec, a: AggCall, s: Side, c: Counts) -> SideValues needs
         }
         let found = std.tasks.par_map_dynamic(numbers(wanted.len() / 256 + 1), 1, { q =>
             let v = Vec.new<u64>()
+            if stopped() { return v }
             for i in q * 256..std.num.min((q + 1) * 256, wanted.len()) { let (r, left) = wanted[i]; v.push(c.find(r, left)) }
             v
         })
@@ -555,8 +556,9 @@ priv fn side_values(e: Exec, a: AggCall, s: Side, c: Counts) -> SideValues needs
     // Sorted lists of (group and value, count) per partition.
     let found = std.tasks.par_map_dynamic(numbers(PARTS), 1, { p =>
         let v = Vec.new<(u64, u64)>()
+        if stopped() { return v }
         for (key, at) in used_slots(s.layout, c.parts[p], p) { v.push((key ^ flip, c.parts[p].slots[at])) }
-        if width > 0 { v.sort() }
+        if quantile || width > 0 { v.sort() }
         if quantile { return v }
         // Each partition holds different values, so their counts add up.
         let n = Vec.new<(u64, u64)>()
@@ -568,9 +570,8 @@ priv fn side_values(e: Exec, a: AggCall, s: Side, c: Counts) -> SideValues needs
         n
     })
     if !quantile { for v in found { for (g, n) in v { out.put(g, n) } }; return out }
-    let all = Vec.new<(u64, u64)>()
-    for v in found { for x in v { all.push(x) } }
-    all.sort()
+    let all = merge_sorted(found)
+    if stopped() { return out }
     let i: u64 = 0
     while i < all.len() {
         let g = if width == 0 { 0u64 } else { all[i].0 / width }
@@ -583,6 +584,37 @@ priv fn side_values(e: Exec, a: AggCall, s: Side, c: Counts) -> SideValues needs
         i = j
     }
     out
+}
+
+/// Merges sorted lists: cuts all of them at the same values and sorts what lies between two cuts, on
+/// all cores. If cancelled, parts are missing.
+pub fn merge_sorted(lists: Vec<Vec<(u64, u64)>>) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+    let some = Vec.new<(u64, u64)>()
+    for l in lists { for i in 0..std.num.min(64, l.len()) { some.push(l[i * l.len() / std.num.min(64, l.len())]) } }
+    some.sort()
+    let pieces: u64 = 256
+    let parts = std.tasks.par_map_dynamic(numbers(pieces), 1, { j =>
+        let v = Vec.new<(u64, u64)>()
+        if stopped() || some.len() == 0 { return v }
+        for l in lists {
+            let lo = if j == 0 { 0u64 } else { first_from(l, some[j * some.len() / pieces]) }
+            let hi = if j + 1 == pieces { l.len() } else { first_from(l, some[(j + 1) * some.len() / pieces]) }
+            for i in lo..hi { v.push(l[i]) }
+        }
+        v.sort()
+        v
+    })
+    let all = Vec.new<(u64, u64)>()
+    for v in parts { for x in v { all.push(x) } }
+    all
+}
+
+/// The place of the first item that isn't less than `x`.
+priv fn first_from(l: [(u64, u64)], x: (u64, u64)) -> u64 {
+    let lo: u64 = 0
+    let hi = l.len()
+    while lo < hi { let m = (lo + hi) / 2; if l[m] < x { lo = m + 1 } else { hi = m } }
+    lo
 }
 
 pub fn numbers(n: u64) -> Vec<u64> { let v = Vec.new<u64>(); for i in 0..n { v.push(i) }; v }
@@ -703,6 +735,9 @@ pub fn run_sql_beside(t: Table, sql: str, all: std.sync.Shared<std.sync.Atomic<u
     print_rows(e, r?)?
 }
 
+const CANCELLED: str = "cancelled"
+priv fn going() needs { std.tasks.Tasks } fails { SqlError } { if stopped() { fail SqlError { what: CANCELLED } } }
+
 priv fn collect(e: Exec, t: Table, sh: Shared) -> Vec<Top> needs { std.tasks.Tasks } fails { SqlError } {
     let next = std.sync.Atomic.new<u64>(0)
     let work = std.tasks.par_map(workers(), { _w =>
@@ -719,6 +754,7 @@ priv fn collect(e: Exec, t: Table, sh: Shared) -> Vec<Top> needs { std.tasks.Tas
     })
     for w in work { if w.error is .Some(what) { fail SqlError { what: what.clone() } } }
     if Room.problem(sh.room) is .Some(what) { fail SqlError { what } }
+    going()?
     if !e.plan.grouped { let v = Vec.new<Top>(); for w in work { v.push(w.top.clone()) }; return v }
 
     let counts = Vec.new<Counts>()
@@ -735,6 +771,7 @@ priv fn collect(e: Exec, t: Table, sh: Shared) -> Vec<Top> needs { std.tasks.Tas
         if !(e.plan.aggs[a].kind is .Uniq | .Quantile) { values.push(SideValues { dense: [], map: Map.new<u64, u64>() }); continue }
         let s = e.from[a]
         values.push(side_values(e, e.plan.aggs[a], e.sides[s], counts[s]))
+        going()?
     }
     if e.main.mode is .Dense {
         let v = Vec.new<[u64]>()
@@ -751,6 +788,7 @@ priv fn collect(e: Exec, t: Table, sh: Shared) -> Vec<Top> needs { std.tasks.Tas
         let f = Finish.of(e)
         f.top.worst = sh.worst.load(std.sync.Ordering.Relaxed)
         let error: Option<str> = .None
+        if stopped() { return (f.top, Option<str>.Some(CANCELLED)) }
         for (g, at) in used_slots(e.main, m, p) {
             try { f.add(e, values, g, m.slots, at, first_state(e.main))? } catch { SqlError { what } => { error = .Some(what); break } }
         }

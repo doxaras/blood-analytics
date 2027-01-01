@@ -20,6 +20,9 @@
   They all show the same memory, so this costs little.
 - Neither `Mutex` nor `Semaphore` is fair: under load some queries waited six seconds while others went ahead of them. There
   is no fair one in the standard library, so the server has its own, with numbered tickets (`db/server/gate.blood`).
+- `with_timeout` runs its body as a task of its own, so it can't take a closure it knows nothing about, and a function can only ask whether
+  it is cancelled from inside a `scope` of its own. A `Tasks` layer that answers "cancelled" after a deadline did the job in two lines,
+  and lets a test cancel a query at any chosen block.
 - A nice surprise: `Tasks` is an effect, so a layer of a few lines that changes `width()` makes running queries share the cores.
   The query code didn't change.
 - The `http` library worked first time, including draining on SIGTERM and handing requests to worker threads.

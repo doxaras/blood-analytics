@@ -20,6 +20,8 @@ pub const WINDOW_NAMES: [str; 5] = ["last minute", "last 5 minutes", "last hour"
 pub struct Model {
     port: u16,
     connected: bool,
+    /// The server wants a key, or another one.
+    refused: bool,
     samples: Vec<Sample>,
     window: u64,
     kind: Option<u64>,
@@ -41,7 +43,7 @@ pub struct Answer { sql: str, ok: bool, lines: Vec<Vec<str>>, rows: u64, ns: u64
 
 pub fn Model.of(port: u16) -> Model {
     let m = Model {
-        port, connected: false, samples: [], window: 1, kind: .None, paused: false, first: 0, last: 0, step: 0,
+        port, connected: false, refused: false, samples: [], window: 1, kind: .None, paused: false, first: 0, last: 0, step: 0,
         shown_window: 1, shown_kind: .None, results: [], times: [], error: "", answer: .None, running: false,
     }
     for _ in PANELS { m.results.push([]); m.times.push([]) }

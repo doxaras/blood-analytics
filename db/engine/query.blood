@@ -1,7 +1,11 @@
 namespace engine
 
-/// Workers claim blocks from a shared counter until none are left.
-@inline(always) priv fn claim(next: std.sync.Atomic<u64>) -> u64 { next.fetch_add(1, std.sync.Ordering.Relaxed) }
+/// Workers claim blocks from a shared counter until none are left, or the query is cancelled. What it
+/// returns then is wrong, so whoever cancels must throw it away.
+@inline(always) priv fn claim(next: std.sync.Atomic<u64>) -> u64 needs { std.tasks.Tasks } { if stopped() { std.u64.MAX } else { next.fetch_add(1, std.sync.Ordering.Relaxed) } }
+
+/// Whether the task this runs in is cancelled. An inner scope inherits that.
+pub fn stopped() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
 
 priv fn workers() -> Vec<u64> needs { std.tasks.Tasks } {
     let ids = Vec.new<u64>()

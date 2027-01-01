@@ -16,10 +16,10 @@ of 28 queries over 100M rows, Blood was faster on 23 on the Intel server and on 
 It answers up to twelve questions at once. With 64 clients asking, it gave 2.3 times as many answers per second as ClickHouse,
 measured on a Mac.
 
-It is a showcase for the language, not a product: Blood is pre-alpha, and the server has no authentication and listens
-on 127.0.0.1 only.
+It is a showcase for the language, not a product: Blood is pre-alpha. The server has [access keys](#access) but no encryption, and
+listens on 127.0.0.1 unless told otherwise.
 
-**Contents:** [Try it](#try-it) · [Speed](#speed) · [Architecture](#architecture) · [Analytics](#analytics) · [Dashboard](#dashboard) ·
+**Contents:** [Try it](#try-it) · [Speed](#speed) · [Architecture](#architecture) · [Analytics](#analytics) · [Access](#access) · [Dashboard](#dashboard) ·
 [What it shows about Blood](#what-it-shows-about-blood) · [Tests](#tests) · [Limits](#limits) · [More](#more)
 
 ## Try it
@@ -238,6 +238,36 @@ fewer of them, and those blocks read as if they had the new one, empty.
 
 [How every number is defined, and how it was checked](docs/analytics.md).
 
+## Access
+
+A new database is open to every program on the machine, but not to web pages in a browser there, nor to other machines. Once it has
+a key, every request needs one:
+
+```sh
+out/engine add-key DIR website write       # may only insert; prints the key, once
+out/engine add-key DIR reports read        # may only ask
+out/engine keys DIR                        # names and rights
+out/engine remove-key DIR website
+
+echo "Authorization: Bearer $KEY" > header.txt      # on the command line, other users could see it
+curl -H @header.txt --data 'report events by day' localhost:8123/analytics
+```
+
+An `admin` key may do both. The server notices changes within about a second, without a restart. The database stores
+only the SHA-256 of each key, which is 32 random bytes. A request without a valid key is refused before its body is read. The
+dashboard takes its key from `ANALYTICS_KEY`.
+
+To let other machines in, put an HTTPS proxy such as Caddy or nginx in front, because **keys and data travel unencrypted** otherwise, and start the
+server with `--need-keys`. It then refuses to start if the file with the keys, `DIR/KEYS`, is missing, for example after an incomplete
+restore. Without that option such a database would be open again. While the server runs, a missing or damaged file keeps everybody out.
+`--listen 0.0.0.0` accepts other machines directly, and always needs keys.
+
+A query may wait and run for 60 seconds together, or `--max-seconds N`. It is stopped at the next step after that, which took up to
+0.2 s more in our tests, and can take longer on larger data.
+
+What is missing: limits per key, so one reader can fill the queue for all others; and limits per address, so a stranger who can reach the
+port can use up its 1,024 connections. Let only the proxy reach it, and limit connections there.
+
 ## Dashboard
 
 `bash bench/live.sh [ROWS_PER_SECOND]` starts a server, streams made-up events into it and opens the dashboard. `q` stops all
@@ -287,6 +317,8 @@ Every push is tested on Linux x86-64, Linux arm64 and macOS:
 - **The same answers as ClickHouse** for the fifteen questions above, 28 SQL queries and 1,000 random ones.
 - **Questions during inserts:** 24 clients ask while 8 insert rows with new texts. Counts must include all rows confirmed
   before the question and none sent after the answer. In the end, every analysis must match a fresh read of the files.
+- **Access keys** over HTTP: every address with every kind of key, and keys made and removed while the server runs. Odd headers must not
+  stop it, nor web pages use it. Queries are cancelled at up to 40 points each, and must not crash.
 - **20,000 SQL requests, most of them broken or hostile,** after which the server must still answer correctly.
 - **The same files, byte for byte,** on all three.
 
@@ -298,7 +330,7 @@ were caught.
 - One process and one machine: no replication, clusters or joins.
 - Each database has one table of events. Properties can be added and renamed while no server has it open, but not removed.
 - Blocks are never merged, so events that arrive late make time filters skip less. Nothing can be deleted.
-- No authentication. Don't expose the port.
+- No encryption: use an HTTPS proxy. No limits per key, and no record of who asked what.
 
 ## More
 

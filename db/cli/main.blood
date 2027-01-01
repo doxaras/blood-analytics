@@ -178,6 +178,17 @@ priv fn change(dir: str, verb: str, names: Vec<str>) needs { std.os.Libc, std.sy
     std.os.write_raw_all(1, "${o}\n")?
 }
 
+/// Keys can be changed while a server has the database open.
+priv fn keys(a: Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+    if a[0] == "add-key" {
+        let key = engine.add_key(a[1], a[2], engine.Right.parse(a[3]) ?? fail engine.DbError { what: "a key may read, write or admin" })?
+        std.os.write_raw_all(1, "${key}\n")?
+        std.os.write_raw_all(2, "Keep it safe: it can't be shown again.\n")?
+    } else if a[0] == "remove-key" { engine.remove_key(a[1], a[2])? } else {
+        for k in engine.read_keys(a[1])? ?? Vec.new<engine.AccessKey>() { std.os.write_raw_all(1, "${k.name}\t${engine.Right.text(k.right)}\n")? }
+    }
+}
+
 priv fn bench(t: engine.Table, runs: u64, dir: str) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
     for q in 1..=8u64 {
         let line = "q${q}"
@@ -193,7 +204,7 @@ priv fn bench(t: engine.Table, runs: u64, dir: str) needs { std.os.Libc, std.tas
     }
 }
 
-priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fails { std.os.Errno, std.Malformed, std.Overflow, std.sys.IoError, engine.DbError, engine.AnalyticsError } {
+priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.Malformed, std.Overflow, std.sys.IoError, engine.DbError, engine.AnalyticsError } {
     if a.len() >= 2 && a[0] == "create" {
         let lock = engine.lock_dir(a[1])?
         defer std.sys.Fs.close_quiet(move lock)
@@ -201,6 +212,7 @@ priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fail
         return
     }
     if a.len() >= 3 && a[0] == "add-property" || a.len() == 4 && a[0] == "rename-property" { change(a[1], a[0], a.slice(2, a.len()))?; return }
+    if a.len() == 4 && a[0] == "add-key" || a.len() == 3 && a[0] == "remove-key" || a.len() == 2 && a[0] == "keys" { keys(a)?; return }
     // Made-up users are numbered from 0, or with "spread" all over the u32 range. "mobile" adds properties.
     let n = a.len()
     while n > 0 && (a[n - 1] == "spread" || a[n - 1] == "mobile") { n = n - 1 }
@@ -213,7 +225,7 @@ priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fail
     if a.len() == 2 && a[0] == "rowbinary" { rowbinary(std.num.parse_u64(a[1])?)?; return }
     if a.len() == 3 && a[0] == "pack" { pack(a[1], a[2], .None)?; return }
     if a.len() >= 4 && a[0] == "pack" { pack(a[1], a[2], .Some(a.slice(3, a.len())))?; return }
-    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE [PROPERTY...] | create DIR [PROPERTY...] | add-property DIR NAME... | rename-property DIR OLD NEW | story DIR USERS DAYS [spread] [mobile] | story-rows USERS DAYS [spread] [mobile] | analytics DIR COMMAND\n")?; return }
+    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE [PROPERTY...] | create DIR [PROPERTY...] | add-property DIR NAME... | rename-property DIR OLD NEW | add-key DIR NAME read|write|admin | remove-key DIR NAME | keys DIR | story DIR USERS DAYS [spread] [mobile] | story-rows USERS DAYS [spread] [mobile] | analytics DIR COMMAND\n")?; return }
     if a[0] == "analytics" { analytics(a[1], a[2])?; return }
     let data = std.os.mmap_ro("${a[1]}/data.pak")?
     defer { let _ = try std.ReadMap.close(move data) }

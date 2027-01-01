@@ -65,7 +65,7 @@ pub fn paint(mut g: terminal.Grid, m: Model, ui: Ui) {
 priv fn header(mut g: terminal.Grid, m: Model) {
     let x = 1 + put(mut g, 1, 0, 30, "blood-analytics", bold(INK)) + 2
     x = x + put(mut g, x, 0, 2, "● ", ink(if m.connected { GOOD } else { BAD }))
-    x = x + put(mut g, x, 0, 50, if m.connected { "live on port ${m.port}" } else { "no answer on port ${m.port}, retrying" }, ink(INK2))
+    x = x + put(mut g, x, 0, 50, if m.connected { "live on port ${m.port}" } else if m.refused { "port ${m.port} wants a read key in ANALYTICS_KEY" } else { "no answer on port ${m.port}, retrying" }, ink(INK2))
     if m.paused { let _ = put(mut g, x + 2, 0, 20, "‖ queries paused", ink(WARN)) }
     let kind = if m.kind is .Some(k) { "kind ${k}" } else { "all kinds" }
     right(mut g, g.cols / 2, 0, g.cols / 2 - 1, "${WINDOW_NAMES[m.window]} · ${kind}", ink(INK))

@@ -57,3 +57,9 @@ pub layer Share(gates: std.sync.Shared<Gates>): std.tasks.Tasks needs { std.task
     }
     ..
 }
+
+/// Cancels what runs in it at `deadline`, as measured by `std.perf.now_ns`. Workers ask before each block.
+pub layer Until(deadline: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn is_cancelled(token: std.tasks.CancelToken) -> bool { std.perf.now_ns() >= deadline || token.is_cancelled() }
+    ..
+}

@@ -62,8 +62,9 @@ priv fn client(port: u16, requests: Vec<std.bytes.Bytes>) -> Client needs { std.
 }
 
 pub fn load(port: u16, path: str, clients: u64, size: u64, first: u64, batches: u64)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError }
 {
+    let auth = engine.key_line()
     let ids = Vec.new<u64>()
     for c in 0..clients { ids.push(c) }
     let work = std.tasks.par_map(ids, { c =>
@@ -72,7 +73,7 @@ pub fn load(port: u16, path: str, clients: u64, size: u64, first: u64, batches: 
         while k < first + batches {
             let body = engine.to_row_binary(engine.gen_chunk(k * size, (k + 1) * size, TOTAL))
             let r = std.bytes.Bytes.with_capacity(body.len() + 512)
-            r.push_str("POST ${path} HTTP/1.1\r\nHost: localhost\r\nIdempotency-Key: batch-${k}\r\nContent-Length: ${body.len()}\r\n\r\n")
+            r.push_str("POST ${path} HTTP/1.1\r\nHost: localhost\r\n${auth}Idempotency-Key: batch-${k}\r\nContent-Length: ${body.len()}\r\n\r\n")
             r.push_bytes(body)
             v.push(r)
             k = k + clients
@@ -102,11 +103,12 @@ const MAX_FEED: u64 = 4000000
 
 /// Streams rows stamped with the current time until interrupted, 20 batches a second. The rate swings
 /// between half and one and a half times `rate` over 30 seconds, to give a dashboard something to show.
-pub fn feed(port: u16, rate: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, engine.DbError } {
+pub fn feed(port: u16, rate: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, engine.DbError } {
     if rate < 20 || rate > MAX_FEED { fail engine.DbError { what: "the rate must be from 20 to ${MAX_FEED} rows a second" } }
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move fd)
     let rx = std.bytes.Bytes.new()
+    let auth = engine.key_line()
     let run = std.time.wall_ns()
     let due = std.perf.now_ns()
     let from: u64 = 0
@@ -124,7 +126,7 @@ pub fn feed(port: u16, rate: u64) needs { std.sys.Net, std.sys.Clock, std.sys.St
         for i in 0..n { rows.ts.push_u64_le(now - (i * 7919) % 2000) }
         let body = engine.to_row_binary(rows)
         let r = std.bytes.Bytes.with_capacity(body.len() + 512)
-        r.push_str("POST /insert HTTP/1.1\r\nHost: localhost\r\nIdempotency-Key: feed-${run}-${k}\r\nContent-Length: ${body.len()}\r\n\r\n")
+        r.push_str("POST /insert HTTP/1.1\r\nHost: localhost\r\n${auth}Idempotency-Key: feed-${run}-${k}\r\nContent-Length: ${body.len()}\r\n\r\n")
         r.push_bytes(body)
         std.sys.Net.send(fd, r)?
         let status = read_reply(fd, mut rx)?

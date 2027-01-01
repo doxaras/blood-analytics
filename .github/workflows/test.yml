@@ -35,6 +35,8 @@ jobs:
           python3 -I bench/crash_change.py 15
       - name: Questions while others insert
         run: python3 -I bench/crowd.py 20
+      - name: Access keys and the time limit
+        run: python3 -I bench/keys.py
       - name: Broken and hostile requests
         run: python3 -I bench/garbage.py
       # Only the answers matter here: shared machines are no place to measure speed.
