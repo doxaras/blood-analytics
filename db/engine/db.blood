@@ -123,7 +123,7 @@ pub fn lock_dir(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 /// Against two programs changing the keys at once. A server that runs doesn't hold it.
-priv fn lock_keys(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+fn lock_keys(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     // Every database has this file, even before its first row.
     must_be_whole(dir)?
     if !std.sys.Fs.exists("${dir}/LOCK")? { fail DbError { what: "${dir} is not a database; make one with: engine create ${dir}" } }

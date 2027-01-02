@@ -39,6 +39,8 @@ jobs:
         run: python3 -I bench/delete.py 15 15
       - name: Backups of a server at work, and killed halfway
         run: python3 -I bench/backup.py 15 15
+      - name: Old events go by themselves, also when killed
+        run: python3 -I bench/keep.py
       - name: Access keys and the time limit
         run: python3 -I bench/keys.py
       - name: Broken and hostile requests

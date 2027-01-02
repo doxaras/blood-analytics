@@ -303,6 +303,22 @@ deleted, once they are gone for good. **They can't be restored.**
 
 An event that arrives after the request counts as new, also if it is from a deleted user.
 
+**Old events can go by themselves.** That is off until you say how long to keep them:
+
+```sh
+out/engine keep DIR 395d          # 1d to 36500d, also while a server runs
+out/engine keep DIR forever       # off again
+out/engine keep DIR               # what it is now
+```
+
+The server then deletes what is older, **for good**: within seconds of the change, whenever it starts, and when a new day begins (UTC). It
+counts whole days, so events go 395 to 396 days after they happened. Each run costs as much as any other deletion. Events that are already too old when
+they arrive are stored, and go the next day.
+
+- It goes by the machine's clock. One that is years ahead would delete too much, so keep it synchronized.
+- While no server runs, nothing is deleted.
+- If a run fails, for example because the disk is full, events stay, the server says so and tries again after an hour. If the setting is damaged, nothing is deleted.
+
 ## Backups
 
 ```sh
@@ -319,7 +335,7 @@ its place.
   there is no backup. After a crash, the log may end in half a record, which can't be told from damage, so start the server once before
   backing up: it drops that record.
 - **A copy that was cut short or failed doesn't open,** not even as an empty database, because a file named `COPYING` stays in it. Delete it and start again. (Killed or failed in its very first moments, it may leave only an empty directory, which opens as a new database.)
-- The access keys' hashes are copied too, so the copy needs the same keys. It isn't encrypted. If `COPY` is new, only the user who made it can read
+- The access keys' hashes are copied too, so the copy needs the same keys, and so is how long events are kept. It isn't encrypted. If `COPY` is new, only the user who made it can read
   it, so a server under another user needs `chown` first.
 - **Older copies still have what was deleted since.** Delete it again after restoring, and don't keep copies for longer than you may.
 - Each backup is a full copy, made on the same machine. Move it to another one, since a broken disk takes both. Scheduling and
@@ -378,6 +394,7 @@ Every push is tested on Linux x86-64, Linux arm64 and macOS:
   confirmation. Then the server is killed in the middle of deletions, and no file may hold a deleted text.
 - **Backups** of a server while 9 clients insert, delete users and merge: each copy is checked against what was confirmed before and sent until
   then. Then backups are killed halfway, and what they leave must not open.
+- **Events that are too old** go and no others, while 6 clients insert, the setting changes, and the server is killed in the middle.
 - **Access keys** over HTTP: every address with every kind of key, and keys made and removed while the server runs. Odd headers must not
   stop it, nor web pages use it. Queries are cancelled at up to 40 points each, and must not crash.
 - **20,000 SQL requests, most of them broken or hostile,** after which the server must still answer correctly.
@@ -390,7 +407,7 @@ were caught.
 
 - One process and one machine: no replication, clusters or joins.
 - Each database has one table of events. Properties can be added and renamed while no server has it open, but not removed.
-- Blocks are only merged by a deletion or `merge`, so until then events that arrive late make time filters skip less. Old events don't expire by themselves: run `older=` from a timer.
+- Blocks are only merged by a deletion or `merge`, so until then events that arrive late make time filters skip less.
 - Inserts wait while events are deleted.
 - Backups are full copies, not incremental.
 - No encryption: use an HTTPS proxy. No limits per key, and no record of who asked what.
@@ -402,7 +419,7 @@ were caught.
 - [Blood friction log: what was awkward, including a compiler bug](docs/friction-log.md)
 
 The screenshots are drawn from the dashboard's captured screen by `docs/screenshot.py`, the charts by `docs/charts.py` from the
-benchmark output in `docs/results`, the diagrams by `docs/diagrams.py`, and the picture for links by `docs/share.py`.
+benchmark output in `docs/results`, the diagrams by `docs/diagrams.py`, and the picture for links by `docs/share.py`, and [pictures for posts](docs/img/social) by `docs/social.py`.
 
 ## License
 

@@ -1,0 +1,44 @@
+namespace server
+
+/// Calls `step`, and returns the time that it asked to delete from before, or 0.
+priv fn asked(mut k: Keeper, now: u64, answer: Option<Reply>) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let got = std.sync.Atomic.new<u64>(0)
+    k.step(now, { from => got.store(from, SEQ); answer.clone() })
+    got.load(SEQ)
+}
+
+test "old events go once a day, and again when the setting changes" {
+    let day: u64 = 86400000
+    let ok: Option<Reply> = .Some(Reply.Removed(1))
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        engine.create("/db", [])?
+        std.sys.Fs.write("/db/LOCK", [])?
+        let k = Keeper.new("/db")
+        // Nobody said how long, so nothing goes.
+        assert asked(mut k, 100 * day, ok) == 0
+        engine.set_keep("/db", 10)?
+        assert asked(mut k, 100 * day + 5, ok) == 90 * day
+        for late in [6u64, 1000, day - 1] { assert asked(mut k, 100 * day + late, ok) == 0 }
+        assert asked(mut k, 101 * day, ok) == 91 * day && asked(mut k, 101 * day + 1, ok) == 0
+        // A change counts at once, in both directions.
+        engine.set_keep("/db", 5)?
+        assert asked(mut k, 101 * day + 2, ok) == 96 * day
+        engine.set_keep("/db", 20)?
+        assert asked(mut k, 101 * day + 3, ok) == 81 * day && asked(mut k, 101 * day + 4, ok) == 0
+        engine.set_keep("/db", 0)?
+        assert asked(mut k, 102 * day, ok) == 0
+        // If it is refused, it is tried again after an hour.
+        engine.set_keep("/db", 20)?
+        assert asked(mut k, 102 * day, .Some(Reply.Refused("no room"))) == 82 * day
+        assert asked(mut k, 102 * day + RETRY_MS - 1, ok) == 0 && asked(mut k, 102 * day + RETRY_MS, ok) == 82 * day
+        // Damage deletes nothing, and doesn't count as done.
+        let good = std.sys.Fs.read("/db/KEEP")?
+        std.sys.Fs.write("/db/KEEP", [50, 10])?
+        assert asked(mut k, 103 * day, ok) == 0
+        std.sys.Fs.write("/db/KEEP", good)?
+        assert asked(mut k, 103 * day, ok) == 83 * day
+        // A server that starts looks again, as events may have come in late.
+        let next = Keeper.new("/db")
+        assert asked(mut next, 103 * day + 9, ok) == 83 * day
+    } }
+}

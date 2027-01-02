@@ -179,6 +179,19 @@ priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mute
     }
 }
 
+/// Deletes old events until the server stops.
+priv fn keep_loop(dir: str, jobs: std.sync.Channel<Job>, stopping: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let k = Keeper.new(dir)
+    let i: u64 = 0
+    while !stopping.load(std.sync.Ordering.Acquire) {
+        if i % 10 == 0 {
+            k.step((std.time.wall_ns() / 1000000).to_u64(), { from => commit(jobs, engine.Batch.plain(engine.empty_chunk()), .None, .Some(engine.Removal { users: Vec.new<u32>(), before: from })) })
+        }
+        i = i + 1
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
 priv fn serve(dir: str, port: u16, listen: std.sys.Ipv4Addr, seconds: u64, need_keys: bool) needs { std.sys.Host, std.tasks.Tasks }
     fails { std.sys.IoError, engine.DbError, http.WorkerLimitExceeded, http.RouteConflict }
 {
@@ -196,7 +209,7 @@ priv fn serve(dir: str, port: u16, listen: std.sys.Ipv4Addr, seconds: u64, need_
     let first = db.past.first
     let live = std.sync.Shared.new_mutex<Live>(Live.of(db)?)
     defer std.sync.Shared.release_mutex_with(move live, |move l: Live| { l.close() })
-    let jobs = std.sync.Channel.new<Job>(COMMITS + DELETIONS)
+    let jobs = std.sync.Channel.new<Job>(COMMITS + DELETIONS + 1)
     defer std.sync.Channel.close_drain(move jobs, |move j: Job| {
         let Job { reply, .. } = move j
         std.sync.Sink.release(move reply)
@@ -220,13 +233,15 @@ priv fn serve(dir: str, port: u16, listen: std.sys.Ipv4Addr, seconds: u64, need_
     let done = std.sync.Channel.new<Option<engine.Packs>>(1)
     defer std.sync.Channel.release(move done)
     let broken = std.sync.Atomic.new<bool>(false)
+    let stopping = std.sync.Atomic.new<bool>(false)
     provide { Share(gates), http.SseHub.None, Work(jobs, live, gates, names, first, seconds) } {
         scope {
             let committer = fork { if hand.try_recv() is .Ok(mine) { commit_loop(move mine, jobs, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) } }
             let sealer = fork { seal_loop(dir, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) }
+            let keeper = fork { keep_loop(dir, jobs, stopping) }
             let workers = fork { pool.run() }
             // On every way out: let running requests finish, then the committer.
-            defer { pool.close(); workers.join_ok(); jobs.close(); committer.join_ok(); sealer.join_ok() }
+            defer { stopping.store(true, std.sync.Ordering.Release); pool.close(); workers.join_ok(); keeper.join_ok(); jobs.close(); committer.join_ok(); sealer.join_ok() }
             provide { http.WorkerLane.FromPool(pool), Routes(access), http.Ticker.None, http.PipeLane.None } { srv.run_on_signals(watch)? }
         }
     }

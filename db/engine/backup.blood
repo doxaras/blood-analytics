@@ -202,6 +202,9 @@ priv fn copy_once(dir: str, to: str, looks: u64, mut mine: Vec<str>) -> Option<u
     for i in 0..ends.len() { save(to, "wal.${small.logs[i].0}", small.logs[i].1[0..ends[i]], mut mine)? }
     // Without its keys, a copy put in the original's place would be open to everybody.
     if read_keys(dir)? is .Some(keys) { save(to, "KEYS", std.bytes.of_str(write_keys(keys)), mut mine)? }
+    // And without this, it would keep events for longer than it may.
+    let days = read_keep(dir)?
+    if days > 0 { save(to, "KEEP", std.bytes.of_str(write_keep(days)), mut mine)? }
     save(to, "MANIFEST", m, mut mine)?
     sync_dir(to)?
     // Opening checks the other files.

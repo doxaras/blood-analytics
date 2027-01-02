@@ -1,0 +1,46 @@
+namespace engine
+
+// How long events are kept. The file KEEP says so, and a server deletes what is older, each day. Without
+// the file, or with 0 days in it, events stay until somebody deletes them.
+
+priv const KEEP_HEAD: str = "blood-analytics keep 1"
+priv const MAX_DAYS: u64 = 36500
+
+fn write_keep(days: u64) -> str {
+    let s = "${KEEP_HEAD}\n${days}\n"
+    "${s}${std.hash.crc32c(std.bytes.of_str(s))}\n"
+}
+
+/// The days that events are kept, or 0 for ever. A damaged file is an error: a wrong number would delete
+/// too much, or nothing.
+pub fn read_keep(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    if !std.sys.Fs.exists("${dir}/KEEP")? { return 0 }
+    let text = std.bytes.to_str(std.sys.Fs.read("${dir}/KEEP")?) ?? ""
+    let lines = text.split("\n")
+    let days: Option<u64> = if lines.len() == 4 { try std.num.parse_u64(lines[1]) } else { .None }
+    let n = days ?? fail DbError { what: "${dir}/KEEP is damaged; set it again with: engine keep" }
+    if n > MAX_DAYS || write_keep(n) != text { fail DbError { what: "${dir}/KEEP is damaged; set it again with: engine keep" } }
+    n
+}
+
+/// Reads `395d` or `forever`.
+pub fn parse_keep(text: str) -> u64 fails { DbError } {
+    if text == "forever" { return 0 }
+    let days: Option<u64> = if text.ends_with("d") { try std.num.parse_u64(text[0..text.len() - 1]) } else { .None }
+    let n = days ?? 0
+    if n < 1 || n > MAX_DAYS { fail DbError { what: "say how long: 1d to ${MAX_DAYS}d, or forever" } }
+    n
+}
+
+/// A server that has the database open notices.
+pub fn set_keep(dir: str, days: u64) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    let lock = lock_keys(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    save_small(dir, "KEEP", write_keep(days))?
+}
+
+/// Events from before this go, at `now`: whole UTC days, so that it changes once a day. 0 if none do.
+pub fn keep_from(days: u64, now: u64) -> u64 {
+    let today = now / DAY_MS
+    if days == 0 || days >= today { 0 } else { (today - days) * DAY_MS }
+}

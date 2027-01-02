@@ -1,0 +1,33 @@
+namespace engine
+
+test "how long events are kept is stored whole or not at all" {
+    for (text, days) in [("1d", 1u64), ("395d", 395), ("36500d", 36500), ("forever", 0)] { assert parse_keep(text)? == days }
+    for bad in ["", "d", "0d", "-1d", "1", "395", "36501d", "1h", "1.5d", "99999999999999999999d", "é", "éd", "Forever", "1d "] { let n: Option<u64> = try parse_keep(bad); assert n is .None }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let none: Option<()> = try set_keep(DIR, 9)
+        assert none is .None && read_keep(DIR)? == 0
+        five_batches()?
+        std.sys.Fs.write("${DIR}/LOCK", [])?
+        assert read_keep(DIR)? == 0
+        for days in [395u64, 0, 36500] { set_keep(DIR, days)?; assert read_keep(DIR)? == days }
+        // Any damage is noticed.
+        let good = std.sys.Fs.read("${DIR}/KEEP")?
+        for i in 0..good.len() { for bit in [1u8, 4, 128] {
+            let bad = good.clone()
+            bad[i] = bad[i] ^ bit
+            std.sys.Fs.write("${DIR}/KEEP", bad)?
+            let n: Option<u64> = try read_keep(DIR)
+            assert n is .None
+        } }
+        for n in 0..good.len() { std.sys.Fs.write("${DIR}/KEEP", good[0..n].to_vec())?; let d: Option<u64> = try read_keep(DIR); assert d is .None }
+        assert no_backup()
+        // A copy keeps events as long as the original.
+        set_keep(DIR, 30)?
+        let _ = backup(DIR, COPY)?
+        assert read_keep(COPY)? == 30 && Db.rows(Db.open(COPY, 1000)?) == 5 * STEP
+    }
+    // Whole days: the first event that stays is from the start of a day.
+    assert keep_from(0, 50 * DAY_MS) == 0 && keep_from(50, 50 * DAY_MS) == 0 && keep_from(51, 50 * DAY_MS) == 0
+    for late in [0u64, 1, DAY_MS - 1] { assert keep_from(10, 50 * DAY_MS + late) == 40 * DAY_MS }
+    assert keep_from(10, 51 * DAY_MS) == 41 * DAY_MS
+}

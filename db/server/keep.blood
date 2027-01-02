@@ -1,0 +1,43 @@
+namespace server
+
+// Deletes events that are older than the database keeps them: when the server starts, when the setting
+// changes, and when a new day begins (UTC). The committer does the deleting, as for a request.
+
+const RETRY_MS: u64 = 3600000
+
+/// `done`: the last time from before which everything went. No new try before `retry`.
+pub struct Keeper { dir: str, done: u64, retry: u64, warned: bool }
+
+pub fn Keeper.new(dir: str) -> Keeper { Keeper { dir: dir.clone(), done: 0, retry: 0, warned: false } }
+
+/// To be called about once a second. `delete` takes the events from before that time, and answers as the
+/// committer does.
+pub fn Keeper.step(mut k: Keeper, now: u64, delete: |u64| -> Option<Reply>) needs { std.sys.Fs, std.sys.Stdio } {
+    let days = try { engine.read_keep(k.dir)? } catch {
+        engine.DbError { what } => { Keeper.warn(mut k, what); return },
+        std.sys.IoError { kind, .. } => { Keeper.warn(mut k, "${kind} on ${k.dir}/KEEP"); return },
+    }
+    k.warned = false
+    let from = engine.keep_from(days, now)
+    // Also if it is earlier than before, as events may have come in late.
+    if from == k.done || now < k.retry { return }
+    if from == 0 { k.done = 0; return }
+    match delete(from) {
+        .Some(Reply.Removed(n)) => {
+            k.done = from
+            if n > 0 { std.sys.Stdio.eprintln("server: deleted ${n} events older than ${days} days") }
+        }
+        .Some(Reply.Refused(why)) => {
+            k.retry = now + RETRY_MS
+            std.sys.Stdio.eprintln("server: couldn't delete events older than ${days} days, next try in an hour: ${why}")
+        }
+        // The server is stopping.
+        _ => { k.retry = now + RETRY_MS }
+    }
+}
+
+/// Once, until it can be read again.
+priv fn Keeper.warn(mut k: Keeper, why: str) needs { std.sys.Stdio } {
+    if !k.warned { std.sys.Stdio.eprintln("server: no old events are deleted: ${why}") }
+    k.warned = true
+}
