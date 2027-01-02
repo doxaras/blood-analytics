@@ -1,7 +1,7 @@
 """python3 -I bench/keep.py: events that are older than the database keeps them, over HTTP. They go within seconds once the
 time is set or changed and when the server starts, others insert and ask meanwhile, and the server is killed while it
 deletes. No other event may go, and no file may hold the text of one that did."""
-import atexit, http.client, os, random, shutil, struct, subprocess, threading, time
+import atexit, fcntl, http.client, os, random, shutil, struct, subprocess, threading, time
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 D, TO, PORT, DAY = ".data/keep", ".data/keep_copy", 18171, 86400000
 left = 86400 - time.time() % 86400
@@ -53,6 +53,13 @@ for turn in range(6):
     for t in waiting: t.join()
     time.sleep(1.3); assert old() == had, "deleted by a setting that was gone"; undone += had > 0
 assert undone, "no deletion was ever waiting"; engine("keep", D, "10d"); end = time.time() + 10
+while old(): assert time.time() < end; time.sleep(.1)
+# A program that is paused while it changes a setting holds up neither inserts nor the end, only the deleting.
+must("/insert", rows(10, TODAY - 8 * DAY, "old.")); shutil.rmtree(TO, ignore_errors=True); engine("backup", D, TO); engine("keep", TO, "7d")
+held = open(D + "/KEYS.LOCK", "a"); fcntl.flock(held, fcntl.LOCK_EX)
+shutil.copy(TO + "/KEEP", D + "/KEEP"); time.sleep(2.5); t = time.time(); must("/insert", rows(10, NOW, "new.")); assert time.time() - t < 2 and old() == 10
+t = time.time(); stop(s); assert time.time() - t < 5; s = serve(); must("/insert", rows(10, NOW, "new.")); time.sleep(1.5); assert old() == 10
+held.close(); end = time.time() + 10
 while old(): assert time.time() < end; time.sleep(.1)
 stop(s)
 # Beside clients, while the setting changes, and the server is killed in the middle of it.

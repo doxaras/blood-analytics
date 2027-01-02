@@ -35,7 +35,7 @@ test "how long events are kept is stored whole or not at all" {
         set_keep(DIR, 9)?
         std.sys.Fs.remove("${DIR}/MANIFEST")?
         let none: Option<()> = try create(DIR, [])
-        assert none is .None
+        assert none is .None && wont_open()
     }
     // Whole days: the first event that stays is from the start of a day.
     assert keep_from(0, 50 * DAY_MS) == 0 && keep_from(50, 50 * DAY_MS) == 0 && keep_from(51, 50 * DAY_MS) == 0

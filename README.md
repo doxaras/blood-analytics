@@ -316,7 +316,7 @@ they arrive are stored, and go the next day.
 
 - It goes by the machine's clock. One that is years ahead would delete too much, so keep it synchronized.
 - While no server runs, nothing is deleted.
-- If the disk is full, events stay and the server goes on. It says so and tries again after an hour, when it starts, or when the time changes.
+- If the disk is full, events stay and the server goes on. It says so and tries again after an hour, when it starts, or when the time changes (the same one again is no change).
   If the setting is damaged or can't be read, nothing is deleted. Run `keep` as the user that the server runs as.
 - **Made a mistake?** Change it back: once that command returns, nothing goes by the old number any more. A deletion that had already begun is
   finished first, though, and can't be undone.

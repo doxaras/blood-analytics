@@ -122,7 +122,7 @@ pub fn lock_dir(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoEr
     lock_file("${dir}/LOCK", "${dir} is open in another process")?
 }
 
-/// Against two programs changing the keys at once. A server that runs doesn't hold it.
+/// Against two programs changing the keys at once. A server only holds it while it deletes old events.
 pub fn lock_keys(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     // Every database has this file, even before its first row.
     must_be_whole(dir)?
@@ -132,6 +132,9 @@ pub fn lock_keys(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
     fd
 }
+
+/// As `lock_keys`, but fails if another program has it: one that is paused could hold it for ever.
+pub fn try_lock_keys(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, DbError } { lock_file("${dir}/KEYS.LOCK", "the settings are being changed")? }
 
 priv fn lock_file(path: str, busy: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
@@ -327,6 +330,11 @@ pub fn read_index(dir: str, p: Packs, past: Past, props: u64) -> std.bytes.Bytes
     widen(index.view_of()[0..p.index_len], past.eras, props)
 }
 
+/// For a new database.
+priv fn no_keep(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    if std.sys.Fs.exists("${dir}/KEEP")? { fail DbError { what: "${dir}/KEEP is from another database and would delete old events from this one; remove it first" } }
+}
+
 /// Creates an empty database whose events have these properties. `Db.add_props` adds more later.
 pub fn create(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     if bad_names(names) is .Some(what) { fail DbError { what } }
@@ -335,8 +343,8 @@ pub fn create(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.Io
     // Before the first seal only a log holds the rows, and under other names it would look damaged and be cut.
     for e in std.sys.Fs.list(dir)? {
         if e.name == "MANIFEST" || e.name.ends_with(".pak") || log_number(e.name) is .Some(_) { fail DbError { what: "${dir} already holds a database" } }
-        if e.name == "KEEP" { fail DbError { what: "${dir}/KEEP is from another database and would delete old events from this one; remove it first" } }
     }
+    no_keep(dir)?
     write_manifest(dir, 1, NOTHING, names, Past { first: names.len(), eras: Vec.new<Era>() })?
 }
 
@@ -466,6 +474,7 @@ fn open_any(dir: str, seal_rows: u64) -> Db needs { std.sys.Fs } fails { std.sys
         let paks = false
         for e in std.sys.Fs.list(dir)? { paks = paks || pak_number(e.name) is .Some(_) }
         if logs.len() > 0 || paks { fail DbError { what: "MANIFEST is missing" } }
+        no_keep(dir)?
         write_manifest(dir, db.epoch, db.packs, [], db.past)?
     }
     let p = db.packs
