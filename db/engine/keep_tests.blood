@@ -4,6 +4,8 @@ test "how long events are kept is stored whole or not at all" {
     for (text, days) in [("1d", 1u64), ("395d", 395), ("36500d", 36500), ("forever", 0)] { assert parse_keep(text)? == days }
     for bad in ["", "d", "0d", "-1d", "1", "395", "36501d", "1h", "1.5d", "99999999999999999999d", "é", "éd", "Forever", "1d "] { let n: Option<u64> = try parse_keep(bad); assert n is .None }
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all(DIR)?
+        std.sys.Fs.write("${DIR}/LOCK", [])?
         let none: Option<()> = try set_keep(DIR, 9)
         assert none is .None && read_keep(DIR)? == 0
         five_batches()?
@@ -25,6 +27,15 @@ test "how long events are kept is stored whole or not at all" {
         set_keep(DIR, 30)?
         let _ = backup(DIR, COPY)?
         assert read_keep(COPY)? == 30 && Db.rows(Db.open(COPY, 1000)?) == 5 * STEP
+    }
+    provide { std.sys.MemFs } {
+        // One that an earlier database left behind would delete events from the next.
+        create(DIR, [])?
+        std.sys.Fs.write("${DIR}/LOCK", [])?
+        set_keep(DIR, 9)?
+        std.sys.Fs.remove("${DIR}/MANIFEST")?
+        let none: Option<()> = try create(DIR, [])
+        assert none is .None
     }
     // Whole days: the first event that stays is from the start of a day.
     assert keep_from(0, 50 * DAY_MS) == 0 && keep_from(50, 50 * DAY_MS) == 0 && keep_from(51, 50 * DAY_MS) == 0

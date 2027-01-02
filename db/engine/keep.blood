@@ -34,6 +34,8 @@ pub fn parse_keep(text: str) -> u64 fails { DbError } {
 
 /// A server that has the database open notices.
 pub fn set_keep(dir: str, days: u64) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    if !std.sys.Fs.exists("${dir}/MANIFEST")? { fail DbError { what: "${dir} is not a database; make one with: engine create ${dir}" } }
+    // A server holds this while it deletes, so once this returns, nothing goes by the old number any more.
     let lock = lock_keys(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     save_small(dir, "KEEP", write_keep(days))?

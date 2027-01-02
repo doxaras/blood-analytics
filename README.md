@@ -295,8 +295,7 @@ deleted, once they are gone for good. **They can't be restored.**
   crash, either all of the events are there or none. Every block's checksum is checked first; if one is wrong, nothing is deleted.
 - **Meanwhile,** questions are answered from the old files, and inserts wait. Deleting one user from 17.8 million events
   took 0.4 s on a Mac with an M4 Pro. Every deletion costs about the same, so put many users in one request.
-  It needs room on the disk for a second copy; without it, the deletion is refused. If not even the log can be packed, the server
-  stops, as after any failed write, and continues where it was once there is room.
+  It needs room on the disk for a second copy; without it, the deletion is refused, and everything stays as it was.
 - **Blocks get merged** on the way: all rows are put in order of time, so events that arrived late no longer make questions about a
   few days read more blocks than needed.
 - Versions from before this feature can't open a database in which something was deleted or merged.
@@ -317,7 +316,11 @@ they arrive are stored, and go the next day.
 
 - It goes by the machine's clock. One that is years ahead would delete too much, so keep it synchronized.
 - While no server runs, nothing is deleted.
-- If a run fails, for example because the disk is full, events stay, the server says so and tries again after an hour. If the setting is damaged, nothing is deleted.
+- If the disk is full, events stay and the server goes on. It says so and tries again after an hour, when it starts, or when the time changes.
+  If the setting is damaged or can't be read, nothing is deleted. Run `keep` as the user that the server runs as.
+- **Made a mistake?** Change it back: once that command returns, nothing goes by the old number any more. A deletion that had already begun is
+  finished first, though, and can't be undone.
+- A restored backup deletes what is too old by now as soon as it is served. To look at old events, run `engine keep COPY forever` first.
 
 ## Backups
 

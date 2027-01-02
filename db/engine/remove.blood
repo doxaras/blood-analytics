@@ -145,7 +145,12 @@ fn remove_at(mut db: Db, what: Removal, pace: Pace) -> u64 needs { std.sys.Fs, s
     if db.sealing > 0 { fail DbError { what: "a seal is running" } }
     if db.unlogged.len() > 0 { fail DbError { what: "there are texts without their rows" } }
     // Before anything is changed.
-    let _ = read_index(db.dir, db.packs, db.past, db.dict.names.len())?
+    let had = read_index(db.dir, db.packs, db.past, db.dict.names.len())?
+    // Each day a server asks for what is too old. Mostly nothing is, and then nothing needs to be written.
+    if what.users.len() == 0 && what.before > 0 && !any_before(db, had, what.before) {
+        remove_paks(db.dir, db.packs.gen)?
+        return 0
+    }
     // The logs hold rows and texts too, so they are packed first, and go.
     if db.mem.kind.len() > 0 || db.new_ids.len() > 0 || db.new_texts.len() > 0 || db.wal_len > 0 { seal_all(mut db)? }
     // Files that an earlier deletion failed to remove still hold what it deleted.
@@ -197,8 +202,9 @@ fn remove_at(mut db: Db, what: Removal, pace: Pace) -> u64 needs { std.sys.Fs, s
     files.ids_len = db.packs.ids_len
     files.ids_crc = db.packs.ids_crc
     let past = Past { first: db.past.first, eras: Vec.new<Era>() }
+    next_manifest(db.dir, db.epoch, files, db.dict.names, past) catch { std.sys.IoError { kind, path } => { tidy(db.dir, db.packs.gen); fail std.sys.IoError { kind, path } } }
     db.broken = true
-    write_manifest(db.dir, db.epoch, files, db.dict.names, past)?
+    switch_manifest(db.dir)?
     db.broken = false
     db.packs = files
     db.past = past
@@ -209,11 +215,41 @@ fn remove_at(mut db: Db, what: Removal, pace: Pace) -> u64 needs { std.sys.Fs, s
     found.gone
 }
 
+/// Whether any event is from before that time. `index` is that of the packed ones.
+priv fn any_before(db: Db, index: std.bytes.Bytes, before: u64) -> bool {
+    let props = db.dict.names.len()
+    let none = std.bytes.Bytes.new()
+    let t = table_with_props(none, index, index.len() / entry_len(props), none, props)
+    for b in 0..blocks(t) { if zone(t, b, 0) < before { return true } }
+    for i in 0..db.mem.kind.len() { if u64_at(db.mem.ts, i) < before { return true } }
+    false
+}
+
+/// As `seal_log`, but if there is no room, the database stays as it was and goes on.
 priv fn seal_all(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
-    try { seal_log(mut db)? } catch {
-        std.sys.IoError { kind, path } => { db.broken = true; fail std.sys.IoError { kind, path } },
-        DbError { what } => { db.broken = true; fail DbError { what } },
-    }
+    let s = Seal { rows: db.mem.clone(), ids: db.new_ids.clone(), texts: db.new_texts.clone(), names: db.dict.names.clone(), past: db.past.clone(), old_log: db.epoch, at: db.packs }
+    let files = try {
+        let f = write_packs(db.dir, s, encode(sort_rows(s.rows), s.at.data_len))?
+        next_manifest(db.dir, s.old_log + 1, f, s.names, s.past)?
+        f
+    } catch { std.sys.IoError { kind, path } => {
+        // What was added must go, or the next rows would come after it.
+        try { cut_back(db.dir, db.packs)? } catch { std.sys.IoError { .. } | DbError { .. } => { db.broken = true } }
+        fail std.sys.IoError { kind, path }
+    } }
+    let _ = Db.start_seal(mut db)?
+    db.broken = true
+    switch_manifest(db.dir)?
+    remove_logs(db.dir, db.epoch)?
+    db.broken = false
+    Db.finish_seal(mut db, files)
+}
+
+priv fn cut_back(dir: str, p: Packs) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    trim(pak_path(dir, "data", p.gen), p.data_len)?
+    trim(pak_path(dir, "index", p.gen), p.index_len)?
+    trim("${dir}/ids.pak", p.ids_len)?
+    trim(pak_path(dir, "dict", p.gen), p.dict_len)?
 }
 
 priv fn tidy(dir: str, keep: u64) needs { std.sys.Fs } {

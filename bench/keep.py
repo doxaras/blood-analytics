@@ -40,6 +40,21 @@ engine("keep", D, "forever"); ask("/insert", rows(5, TODAY - 50 * DAY, "late."))
 # A copy keeps them no longer than the original.
 engine("keep", D, "30d"); becomes({"today.": 100, "edge.": 100}); ask("/insert", rows(5, TODAY - 50 * DAY, "late.")); engine("backup", D, TO); stop(s); assert traces("late.", TO)
 s = serve(TO); becomes({"today.": 100, "edge.": 100}); stop(s); assert not traces("late.", TO)
+# Once `keep` returns, nothing goes by the old number any more, however many deletions wait before this one.
+shutil.rmtree(D); engine("create", D, "name"); key = engine("add-key", D, "me", "admin"); s = serve(); undone = 0
+def must(path, b=b""): c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60); c.request("POST", path, b, {"Authorization": "Bearer " + key}); r = c.getresponse(); t = r.read().decode(); assert r.status == 200, (r.status, t); return t
+def old(): return sum(int(l.split("\t")[1]) for l in must("/analytics", b"report events by name").split("\n")[1:] if l.startswith("old."))
+for i in range(12): must("/insert", rows(200000, NOW, "new."))
+for turn in range(6):
+    if not old(): must("/insert", rows(10, TODAY - 50 * DAY, "old."))
+    waiting = [threading.Thread(target=must, args=("/merge",)) for _ in range(6)]
+    for t in waiting: t.start()
+    engine("keep", D, "10d"); time.sleep(.2 + turn * .2); engine("keep", D, "forever"); had = old()
+    for t in waiting: t.join()
+    time.sleep(1.3); assert old() == had, "deleted by a setting that was gone"; undone += had > 0
+assert undone, "no deletion was ever waiting"; engine("keep", D, "10d"); end = time.time() + 10
+while old(): assert time.time() < end; time.sleep(.1)
+stop(s)
 # Beside clients, while the setting changes, and the server is killed in the middle of it.
 shutil.rmtree(D); engine("create", D, "name"); rnd = random.Random(1); confirmed = 0; kills = 0
 for turn in range(12):
@@ -65,4 +80,5 @@ for turn in range(12):
     assert confirmed + ok[0] <= x["new."] <= confirmed + sent[0], (confirmed, ok, x, sent); confirmed = x["new."]
     assert not traces("gone"); stop(s)
 for d in (D, TO): shutil.rmtree(d)
+print(f"a change stopped {undone} of 6 deletions that waited")
 print(f"old events went {took:.1f} s after the time was set; {confirmed:,} newer ones stayed through {kills} kills and {12 - kills} stops")

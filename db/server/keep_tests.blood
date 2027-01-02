@@ -1,9 +1,11 @@
 namespace server
 
 /// Calls `step`, and returns the time that it asked to delete from before, or 0.
-priv fn asked(mut k: Keeper, now: u64, answer: Option<Reply>) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn asked(mut k: Keeper, now: u64, answer: Option<Reply>) -> u64 needs { std.sys.Fs, std.sys.Stdio } { asked_at(mut k, now, now, answer) }
+
+priv fn asked_at(mut k: Keeper, now: u64, steady: u64, answer: Option<Reply>) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
     let got = std.sync.Atomic.new<u64>(0)
-    k.step(now, { from => got.store(from, SEQ); answer.clone() })
+    k.step(now, steady, { from, _ => got.store(from, SEQ); answer.clone() })
     got.load(SEQ)
 }
 
@@ -31,6 +33,22 @@ test "old events go once a day, and again when the setting changes" {
         engine.set_keep("/db", 20)?
         assert asked(mut k, 102 * day, .Some(Reply.Refused("no room"))) == 82 * day
         assert asked(mut k, 102 * day + RETRY_MS - 1, ok) == 0 && asked(mut k, 102 * day + RETRY_MS, ok) == 82 * day
+        // Unless the setting changed, or the clock was ahead then: the pause doesn't go by it.
+        let no: Option<Reply> = .Some(Reply.Refused("no room"))
+        engine.set_keep("/db", 21)?
+        assert asked_at(mut k, 5000 * day, 7, no) == 4979 * day && asked_at(mut k, 103 * day, 8, ok) == 0
+        engine.set_keep("/db", 20)?
+        assert asked_at(mut k, 103 * day, 9, no) == 83 * day && asked_at(mut k, 103 * day, 10, no) == 0
+        assert asked_at(mut k, 103 * day, 9 + RETRY_MS, .Some(Reply.Changed)) == 83 * day
+        // If the setting changed while the deletion waited, look again at once.
+        assert asked_at(mut k, 103 * day, 10 + RETRY_MS, ok) == 83 * day
+        engine.set_keep("/db", 22)?
+        assert asked_at(mut k, 103 * day, 11 + RETRY_MS, no) == 81 * day
+        engine.set_keep("/db", 0)?
+        assert asked_at(mut k, 103 * day, 12 + RETRY_MS, ok) == 0
+        engine.set_keep("/db", 22)?
+        assert asked_at(mut k, 103 * day, 13 + RETRY_MS, ok) == 81 * day
+        engine.set_keep("/db", 20)?
         // Damage deletes nothing, and doesn't count as done.
         let good = std.sys.Fs.read("/db/KEEP")?
         std.sys.Fs.write("/db/KEEP", [50, 10])?

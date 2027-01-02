@@ -176,7 +176,7 @@ test "a failed write while deleting: the database goes on, or says that it can't
         }
         assert deleted_ok(if n is .Some(_) { 1u64 } else { 0u64 })?
     } }
-    assert refused > 5 && broke > 2
+    assert refused > 8 && broke > 0
 }
 
 /// Rows at random: late, at the same time, with users up to the largest number and few texts.
@@ -350,5 +350,72 @@ test "deleting refuses damage, pending seals and odd requests" {
     assert Removal.parse("older=10d", now)?.before == now - 10 * DAY_MS
     for s in ["", "user=", "user=x", "user=4294967296", "user=-1", "user=1,", "user=1 before=2026-01-01", "before=", "before=0", "before=2026-02-30", "older=0d", "older=5", "older=99999d", "users=1", "*", "é", "user=é", "before=é", "older=é", "older=1é"] {
         assert !(try Removal.parse(s, now)).is_ok()
+    }
+}
+
+test "without room a deletion changes nothing, whenever it runs out, and the database goes on" {
+    let refused: u64 = 0
+    for at in 1..60u64 { provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs } {
+        five_batches()?
+        let db = Db.open(DIR, 1000)?
+        // From here on every write fails until there is room again, as on a full disk.
+        let st = std.sync.Shared.new_mutex<u64>(at)
+        defer std.sync.Shared.release_mutex(move st)
+        let n: Option<u64> = provide { NoRoom(st) } { try { .Some(db.remove(cut())?) } catch { DbError { .. } => .None, std.sys.IoError { .. } => .None } }
+        if n is .Some(_) { continue }
+        refused = refused + 1
+        assert !db.broken && spelled_rows(db)?.view_of() == want(0, 5).view_of()
+        // Nothing old: then no write is needed, whether there is room or not.
+        let zero = provide { NoRoom(st) } { db.remove(Removal { users: Vec.new<u32>(), before: 1 })? }
+        assert zero == 0
+        // Without reopening it, which would repair much. Some are closed here, the others go on.
+        put_batch(mut db, 8)?
+        if at % 2 == 0 {
+            db.seal()?
+            let all = want(0, 5)
+            all.push_bytes(want(8, 9))
+            assert spelled_rows(Db.open(DIR, 1000)?)?.view_of() == all.view_of()
+            continue
+        }
+        assert db.remove(cut())? == 3 * STEP
+        for e in std.sys.Fs.list(DIR)? {
+            let bytes = std.sys.Fs.read("${DIR}/${e.name}")?
+            for k in 0..3u64 { assert !holds(bytes, "batch ${k} of 0") }
+        }
+        put_batch(mut db, 9)?
+        let rest = want(3, 5)
+        rest.push_bytes(want(8, 10))
+        let again = Db.open(DIR, 1000)?
+        assert spelled_rows(again)?.view_of() == rest.view_of()
+        for k in [0u64, 1, 2, 3, 4, 8, 9] { assert again.seen(BatchId { hi: k, lo: 1 }) }
+    } }
+    assert refused > 7
+}
+
+/// Writes work until the `left`th one. That one stores half, and it and all later ones fail.
+priv layer NoRoom(left: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let n = std.sync.Shared.with_mutex(left, |mut m: u64| -> u64 { if m > 0 { m = m - 1 }; m })
+        if n > 0 { std.sys.Fs.write_all(fd, bytes)?; return }
+        std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])?
+        fail std.sys.io_of(28, "")
+    }
+    ..
+}
+
+test "old events are found wherever they are, and if there are none nothing is written" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        create(DIR, ["platform", "version"])?
+        let db = Db.open(DIR, 1000)?
+        put_batch(mut db, 3)?
+        db.seal()?
+        let files = std.sys.Fs.list(DIR)?.len()
+        // Only in the log.
+        put_batch(mut db, 1)?
+        let none = Removal { users: Vec.new<u32>(), before: u64_at(mixed(1).rows.ts, 0) }
+        let (epoch, log) = (db.epoch, db.wal_len)
+        assert db.remove(none)? == 0 && db.epoch == epoch && db.wal_len == log && std.sys.Fs.list(DIR)?.len() == files + 1
+        assert db.remove(cut())? == STEP && db.remove(cut())? == 0
+        assert spelled_rows(Db.open(DIR, 1000)?)?.view_of() == want(3, 4).view_of()
     }
 }

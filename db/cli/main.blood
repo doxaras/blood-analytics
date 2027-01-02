@@ -201,7 +201,8 @@ priv fn keys(a: Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Random } fail
 /// Says or sets how long events are kept. A server may have the database open.
 priv fn keep(a: Vec<str>) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
     if a.len() == 2 {
-        if !std.sys.Fs.exists("${a[1]}/LOCK")? { fail engine.DbError { what: "${a[1]} is not a database" } }
+        engine.must_be_whole(a[1])?
+        if !std.sys.Fs.exists("${a[1]}/MANIFEST")? { fail engine.DbError { what: "${a[1]} is not a database" } }
         let days = engine.read_keep(a[1])?
         std.os.write_raw_all(1, if days == 0 { "forever\n" } else { "${days}d\n" })?
         return

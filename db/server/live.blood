@@ -58,10 +58,11 @@ priv fn pack(rows: engine.Chunk) -> engine.Packed needs { std.tasks.Tasks } {
 
 @derive(Copy) pub struct Stats { rows: u64, batches: u64, flushes: u64, duplicates: u64 }
 
-pub enum Reply { Stored, Duplicate, TooManyTexts, Failed, Removed(u64), Refused(str) }
+pub enum Reply { Stored, Duplicate, TooManyTexts, Failed, Removed(u64), Refused(str), Changed }
 
-/// Rows to store, or with `remove` events to delete.
-pub struct Job { rows: engine.Batch, id: Option<engine.BatchId>, remove: Option<engine.Removal>, reply: std.sync.Sink<Reply> }
+/// Rows to store, or with `remove` events to delete. With `days`, it is because they are older than that, and
+/// only happens if that is still how long the database keeps them.
+pub struct Job { rows: engine.Batch, id: Option<engine.BatchId>, remove: Option<engine.Removal>, days: u64 = 0, reply: std.sync.Sink<Reply> }
 
 priv fn load_sealed(dir: str, p: engine.Packs, past: engine.Past, props: u64) -> Sealed needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError } {
     // Blocks whose columns are all constant take no data, so there may be an index without any.
@@ -166,15 +167,16 @@ pub fn commit_loop(move db: engine.Db, jobs: std.sync.Channel<Job>, todo: std.sy
         let here = Set.new<engine.BatchId>()
         let rows = engine.empty_chunk()
         let removal: Option<engine.Removal> = .None
+        let kept: u64 = 0
         let remover = Vec.new_linear<std.sync.Sink<Reply>>()
         let next: Option<Job> = .Some(move first)
         loop {
             match move next {
                 .None => break,
                 .Some(job) => {
-                    let Job { rows: r, id, remove, reply } = move job
+                    let Job { rows: r, id, remove, days, reply } = move job
                     // What came before it is stored first, and deleted too if it matches.
-                    if remove is .Some(_) { removal = remove; remover.push_linear(move reply); break }
+                    if remove is .Some(_) { removal = remove; kept = days; remover.push_linear(move reply); break }
                     let repeat = if id is .Some(x) { db.seen(x) || here.contains(x) } else { false }
                     if repeat { repeats.push_linear(move reply) } else if db.take(r) is .Some(c) {
                         if id is .Some(x) { ids.push(x); let _ = here.insert(x) }
@@ -210,7 +212,7 @@ pub fn commit_loop(move db: engine.Db, jobs: std.sync.Channel<Job>, todo: std.sy
                 match r { .Some(.Some(files)) => db.finish_seal(files), _ => { failed = true; on_failure() } }
             }
             if !failed {
-                try { answer = remove(mut db, what, live)? } catch {
+                try { answer = if kept > 0 { expire(mut db, what, kept, live)? } else { remove(mut db, what, live)? } } catch {
                     std.sys.IoError { kind, .. } => { failed = true; std.sys.Stdio.eprintln("server: ${kind} while deleting") },
                     engine.DbError { what } => { failed = true; std.sys.Stdio.eprintln("server: ${what}") },
                 }
@@ -223,6 +225,17 @@ pub fn commit_loop(move db: engine.Db, jobs: std.sync.Channel<Job>, todo: std.sy
             try { let _ = todo.send(db.start_seal()?) } catch { engine.DbError { .. } => { failed = true } }
         }
     }
+}
+
+/// As `remove`, if events are still kept for `days`. That can't change while this runs.
+priv fn expire(mut db: engine.Db, what: engine.Removal, days: u64, live: std.sync.Shared<std.sync.Mutex<Live>>) -> Reply
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, engine.DbError }
+{
+    let lock = engine.lock_keys(db.dir) catch { std.sys.IoError { kind, .. } => return Reply.Refused("${kind} on KEYS.LOCK"), engine.DbError { what } => return Reply.Refused(what) }
+    defer std.sys.Fs.close_quiet(move lock)
+    let now: Option<u64> = try engine.read_keep(db.dir)
+    if now != .Some(days) { return Reply.Changed }
+    remove(mut db, what, live)?
 }
 
 /// Deletes events while queries go on over the old files. They see either all of them or none. Fails if

@@ -87,10 +87,10 @@ priv fn given(req: http.Request) -> Option<Vec<str>> fails { engine.BadRows } {
 priv fn busy() -> http.Response { http.Response.text(503u16, "too many requests waiting; try again\n") }
 
 /// Hands a job to the committer and waits for its answer. `None` if the server is stopping.
-priv fn commit(jobs: std.sync.Channel<Job>, move rows: engine.Batch, id: Option<engine.BatchId>, move remove: Option<engine.Removal>) -> Option<Reply> {
+priv fn commit(jobs: std.sync.Channel<Job>, move rows: engine.Batch, id: Option<engine.BatchId>, move remove: Option<engine.Removal>, days: u64) -> Option<Reply> {
     let done = std.sync.Channel.new<Reply>(1)
     defer std.sync.Channel.release(move done)
-    match jobs.send(Job { rows, id, remove, reply: done.sink() }) {
+    match jobs.send(Job { rows, id, remove, days, reply: done.sink() }) {
         .Ok(_) => (),
         .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
             let Job { reply, .. } = move item
@@ -107,7 +107,7 @@ priv fn delete(jobs: std.sync.Channel<Job>, text: Option<str>) -> http.Response 
     if text is .Some(s) {
         what = engine.Removal.parse(s, (std.time.wall_ns() / 1000000).to_u64()) catch { engine.DbError { what } => return http.Response.text(400u16, "${what}\n") }
     }
-    match commit(jobs, engine.Batch.plain(engine.empty_chunk()), .None, .Some(what)) {
+    match commit(jobs, engine.Batch.plain(engine.empty_chunk()), .None, .Some(what), 0) {
         .Some(Reply.Removed(n)) => http.Response.text(200u16, "deleted ${n}\n"),
         .Some(Reply.Refused(why)) => http.Response.text(503u16, "${why}\n"),
         .None => http.Response.text(503u16, "shutting down\n"),
@@ -122,7 +122,7 @@ priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, names: Vec<str>, 
     let limit = (std.time.wall_ns() / 1000000).to_u64() + MAX_AHEAD_MS
     for i in 0..n { if engine.u64_at(rows.rows.ts, i) > limit { return http.Response.text(400u16, "ts is more than a day ahead of the server's clock\n") } }
     let id: Option<engine.BatchId> = if req.header("Idempotency-Key") is .Some(k) { .Some(engine.BatchId.of(std.bytes.of_str(k))) } else { .None }
-    match commit(jobs, move rows, id, .None) {
+    match commit(jobs, move rows, id, .None, 0) {
         .None => http.Response.text(503u16, "shutting down\n"),
         .Some(Reply.Stored) => http.Response.text(200u16, "stored ${n}\n"),
         .Some(Reply.TooManyTexts) => http.Response.text(400u16, "a property would have more than ${engine.MAX_TEXTS - 1} different texts\n"),
@@ -180,15 +180,15 @@ priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mute
 }
 
 /// Deletes old events until the server stops.
-priv fn keep_loop(dir: str, jobs: std.sync.Channel<Job>, stopping: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn keep_loop(dir: str, jobs: std.sync.Channel<Job>, stopping: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let k = Keeper.new(dir)
     let i: u64 = 0
     while !stopping.load(std.sync.Ordering.Acquire) {
         if i % 10 == 0 {
-            k.step((std.time.wall_ns() / 1000000).to_u64(), { from => commit(jobs, engine.Batch.plain(engine.empty_chunk()), .None, .Some(engine.Removal { users: Vec.new<u32>(), before: from })) })
+            k.step((std.time.wall_ns() / 1000000).to_u64(), std.perf.now_ns() / 1000000, { from, days => commit(jobs, engine.Batch.plain(engine.empty_chunk()), .None, .Some(engine.Removal { users: Vec.new<u32>(), before: from }), days) })
         }
         i = i + 1
-        std.time.sleep(std.time.millis(100))
+        std.tasks.sleep(std.time.millis(100)) ?? ()
     }
 }
 
