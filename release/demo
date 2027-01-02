@@ -1,0 +1,35 @@
+#!/bin/sh
+# ./demo [EVENTS_PER_SECOND] [DIR]: a server, a stream of made-up events and the live dashboard, in this terminal.
+# Press q to stop all three. Without DIR the events are temporary. The server takes a free port, or PORT.
+bin=${BIN:-$(cd "$(dirname "$0")" && pwd)}
+rate=${1:-50000}; tmp=""; log=""; server=""; feed=""; dash=""
+case $rate in *[!0-9]* | "") echo "usage: demo [EVENTS_PER_SECOND] [DIR]" >&2; exit 2 ;; esac
+if ! [ -t 0 ] || ! [ -t 1 ]; then echo "demo: needs a terminal; with Docker, use: docker run -it --rm ..." >&2; exit 1; fi
+# Without this the programs would only say "illegal instruction".
+if [ "$(uname -sm)" = "Linux x86_64" ] && ! grep -qw avx2 /proc/cpuinfo; then
+  echo "demo: this processor lacks AVX2 (Intel has it since 2013, AMD since 2015). Building from source with BLOOD_CPU=generic may work." >&2; exit 1
+fi
+stop() {
+  trap '' INT TERM HUP
+  for p in $dash $feed $server; do kill "$p" 2>/dev/null; done
+  wait
+  [ -z "$tmp" ] || rm -rf "$tmp"
+  [ -z "$log" ] || rm -f "$log"
+}
+trap stop EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+log=$(mktemp) || exit 1
+if [ -n "${2:-}" ]; then dir=$2; else tmp=$(mktemp -d "${TMPDIR:-/tmp}/blood-demo-XXXXXX") || exit 1; dir=$tmp; fi
+"$bin/server" serve "$dir" "${PORT:-0}" 2>"$log" & server=$!
+i=0; port=""
+while [ -z "$port" ]; do
+  port=$(sed -n 's/.*listening on [0-9.]*:\([0-9]*\).*/\1/p' "$log")
+  kill -0 "$server" 2>/dev/null || { cat "$log" >&2; exit 1; }
+  i=$((i + 1)); [ $i -lt 300 ] || { echo "demo: the server doesn't start" >&2; cat "$log" >&2; exit 1; }
+  sleep 0.1
+done
+"$bin/server" feed "$port" "$rate" 2>>"$log" & feed=$!
+# In the background, so that this script still answers signals. It keeps the terminal.
+exec 3<&0
+"$bin/dash" "$port" <&3 & dash=$!
+wait "$dash"; code=$?; dash=""
+exit $code

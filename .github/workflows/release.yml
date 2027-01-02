@@ -1,0 +1,118 @@
+# Builds the downloads and the Docker image for every push, and tries them out. Only a tag such as v0.1.0 publishes them.
+name: release
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+jobs:
+  archive:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No cache here: what is published comes from downloads that setup.sh has checked.
+      - name: Unit tests and build
+        run: sh setup.sh
+      - name: Archive
+        run: |
+          sh release/archive.sh
+          mkdir unpacked && tar -xzf out/release/*.tar.gz -C unpacked --strip-components 1
+      - name: Same answers as the build for this processor
+        run: python3 -I bench/portable.py 200000 90 5 "native=out" "download=unpacked"
+      - name: The demo
+        run: python3 -I release/test_demo.py unpacked/demo
+      - name: Kill it, and ask it badly
+        run: |
+          cp unpacked/engine unpacked/server unpacked/dash out/
+          sh bench/same_files.sh
+          python3 -I bench/crash_serve.py 10
+          python3 -I bench/keep.py
+          python3 -I bench/garbage.py
+      - name: On the oldest processor and system it is for
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y qemu-user-static >/dev/null
+          case $(uname -m) in x86_64) old="qemu-x86_64-static -cpu Haswell-noTSX" ;; *) old="qemu-aarch64-static -cpu neoverse-n1" ;; esac
+          printf '#!/bin/sh\nexec %s "%s/unpacked/engine" "$@"\n' "$old" "$PWD" > out/engine
+          sh bench/same_files.sh
+          docker run --rm -v "$PWD/unpacked:/b:ro" ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f \
+            sh -c '/b/engine story /tmp/d 20000 60 && /b/engine analytics /tmp/d "sessions"'
+      - name: The Docker image
+        if: runner.os == 'Linux'
+        run: |
+          case $(uname -m) in x86_64) p=linux/amd64 ;; *) p=linux/arm64 ;; esac
+          sh release/image.sh $p out/release --load -t blood-analytics:test
+          python3 -I release/test_image.py blood-analytics:test
+          python3 -I release/test_demo.py docker run --rm -it --label demo-test blood-analytics:test demo
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.os }}
+          path: out/release/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+  # Everything that publishing does, except publishing.
+  together:
+    needs: archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist; [ "$(ls | wc -l)" = 3 ]; sha256sum *.tar.gz > SHA256SUMS; cat SHA256SUMS
+      - name: Image for both processors
+        run: |
+          docker buildx create --use --driver docker-container
+          sh release/image.sh linux/amd64,linux/arm64 dist
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: together
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      ACTOR: ${{ github.actor }}
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag fits the programs, and is on main
+        run: |
+          grep -qF "version: \"${TAG#v}\"" db/server/package.blood
+          git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        run: |
+          (cd dist; [ "$(ls | wc -l)" = 3 ]; sha256sum *.tar.gz > SHA256SUMS; cat SHA256SUMS)
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker buildx create --use --driver docker-container
+          sh release/image.sh linux/amd64,linux/arm64 dist --push -t "$IMAGE:${TAG#v}" -t "$IMAGE:latest"
+          gh release create "$TAG" dist/* --verify-tag --title "blood-analytics ${TAG#v}" --notes-file release/notes.md

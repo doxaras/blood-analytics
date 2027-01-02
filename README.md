@@ -24,15 +24,48 @@ listens on 127.0.0.1 unless told otherwise.
 
 ## Try it
 
+One command starts a server, sends it made-up events and opens the live dashboard. `q` quits, and nothing is kept:
+
+```sh
+docker run -it --rm ghcr.io/doxaras/blood-analytics demo
+```
+
+Or without Docker, on Linux (x86-64 and arm64) and Apple silicon Macs:
+
+```sh
+curl -fL https://github.com/doxaras/blood-analytics/releases/latest/download/blood-analytics-$(uname -s)-$(uname -m).tar.gz | tar xz
+blood-analytics-*/demo
+```
+
+The downloads need glibc 2.34 (Ubuntu 22.04, Debian 12, RHEL 9) or macOS 15, and a processor with AVX2, or for arm64 one like
+Graviton2, Raspberry Pi 5 or Apple's M1, or newer. **The macOS programs are not signed or notarised by Apple.** The command above works anyway; if you
+download the [archive](https://github.com/doxaras/blood-analytics/releases) with a browser, macOS refuses to run them until you allow it, and the
+`README.txt` in it says how. `SHA256SUMS` beside the archives has their checksums.
+
+<details><summary>Your own database in Docker</summary>
+
+```sh
+docker volume create events
+docker run --rm -v events:/data ghcr.io/doxaras/blood-analytics engine create /data
+docker run --rm -v events:/data ghcr.io/doxaras/blood-analytics engine add-key /data me admin      # shows the key once
+docker run -d --name events -v events:/data -p 127.0.0.1:8123:8123 ghcr.io/doxaras/blood-analytics
+```
+
+It runs without root rights, and doesn't start without a key. Keys and data travel unencrypted, so put an HTTPS proxy in front before you open
+the port to others.
+
+</details>
+
+**From source**, with every analysis in one go:
+
 ```sh
 git clone https://github.com/doxaras/blood-analytics && cd blood-analytics
 sh setup.sh              # downloads Blood into .tools, runs the tests, builds
 bash bench/demo.sh       # makes up 200,000 users' journeys and runs every analysis on them
-bash bench/live.sh       # a server, a stream of events and the dashboard; q quits
+bash bench/live.sh       # the same demo with more events
 ```
 
-Runs on Linux (x86-64 and arm64) and on Apple Silicon macOS. It needs Clang: `sudo apt install clang curl git` on Ubuntu 24.04, the
-Xcode Command Line Tools on macOS. The scripts in `bench/` need Python 3.
+This needs Clang: `sudo apt install clang curl git` on Ubuntu 24.04, the Xcode Command Line Tools on macOS. The scripts in `bench/` need Python 3.
 
 ## Speed
 
@@ -405,6 +438,9 @@ Every push is tested on Linux x86-64, Linux arm64 and macOS:
 
 Deliberate bugs were planted throughout to see whether the tests notice. Several times they did not at first; tests were added until all
 were caught.
+
+The downloads and the Docker image are built on every push too, and tried out: the demo in a terminal, kills under load, the same answers as a
+build for the processor at hand, and on Linux also an emulated processor of the oldest kind they are for.
 
 ## Limits
 
