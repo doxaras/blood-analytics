@@ -318,7 +318,7 @@ its place.
 - **Everything with a checksum is checked:** each block, each log record and the other files, except `KEYS`, which has none. If anything is damaged,
   there is no backup. After a crash, the log may end in half a record, which can't be told from damage, so start the server once before
   backing up: it drops that record.
-- **A copy that was cut short or failed doesn't open,** not even as an empty database, because a file named `COPYING` stays in it. Delete it and start again. (Killed in its very first moments, it may leave only an empty directory.)
+- **A copy that was cut short or failed doesn't open,** not even as an empty database, because a file named `COPYING` stays in it. Delete it and start again. (Killed or failed in its very first moments, it may leave only an empty directory, which opens as a new database.)
 - The access keys' hashes are copied too, so the copy needs the same keys. It isn't encrypted. If `COPY` is new, only the user who made it can read
   it, so a server under another user needs `chown` first.
 - **Older copies still have what was deleted since.** Delete it again after restoring, and don't keep copies for longer than you may.
