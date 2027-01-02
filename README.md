@@ -310,13 +310,17 @@ out/engine backup DIR COPY        # also while a server uses DIR; COPY must be e
 ```
 
 The copy is a database like any other, as the original was at one moment: with every event confirmed before the command began, and with
-each deletion there completely or not at all. **To restore,** stop the server and serve the copy, or `backup` it to where the original was.
+each deletion there completely or not at all. **To restore,** stop the server and serve the copy. Or move the original away and `backup` the copy to
+its place.
 
 - **The server isn't paused.** Files only grow, and `MANIFEST` says how much of them counts. If it changed while the files were being
   opened, the backup starts over.
-- **Everything is checked:** each block's checksum, the other files, and that the copy opens. If anything is damaged, there is no backup.
-- **`MANIFEST` is written last,** so a copy that was cut short doesn't open. Delete it and start again.
-- The access keys' hashes are copied too, so the copy needs the same keys. It isn't encrypted.
+- **Everything with a checksum is checked:** each block, each log record and the other files, except `KEYS`, which has none. If anything is damaged,
+  there is no backup. After a crash, the log may end in half a record, which can't be told from damage, so start the server once before
+  backing up: it drops that record.
+- **A copy that was cut short or failed doesn't open,** not even as an empty database, because a file named `COPYING` stays in it. Delete it and start again.
+- The access keys' hashes are copied too, so the copy needs the same keys. It isn't encrypted, but only the user who made it can read
+  it, so a server under another user needs `chown` first.
 - **Older copies still have what was deleted since.** Delete it again after restoring, and don't keep copies for longer than you may.
 - Each backup is a full copy, made on the same machine. Move it to another one, since a broken disk takes both. Scheduling and
   removing old ones is up to you.

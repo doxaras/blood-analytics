@@ -75,7 +75,20 @@ test "a backup is the database of one moment, whatever happens to the original m
     assert retried > 5
 }
 
-priv fn no_backup() -> bool needs { std.sys.Fs, std.tasks.Tasks } { let n: Option<u64> = try backup(DIR, COPY); n is .None }
+priv fn no_backup() -> bool needs { std.sys.Fs, std.tasks.Tasks } { let n: Option<u64> = try backup_within(DIR, COPY, 2); n is .None }
+
+/// Nothing opens a copy that isn't whole, not even as a new database.
+priv fn closed(dir: str) -> bool needs { std.sys.Fs } {
+    let d: Option<Db> = try Db.open(dir, 1000)
+    let c: Option<()> = try create(dir, [])
+    let i: Option<(u64, std.bytes.Bytes, str)> = try index_in(dir)
+    d is .None && c is .None && i is .None
+}
+
+priv fn only_marks() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(COPY)? { if e.name != "LOCK" && e.name != COPYING { return false } }
+    closed(COPY)
+}
 
 test "a backup that can't be made leaves nothing behind" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
@@ -91,14 +104,14 @@ test "a backup that can't be made leaves nothing behind" {
             bad[9] = bad[9] ^ 1
             std.sys.Fs.write("${DIR}/${name}", bad)?
             assert no_backup() && std.sys.Fs.read("${DIR}/${name}")? == bad
-            if std.sys.Fs.exists(COPY)? { for e in std.sys.Fs.list(COPY)? { assert e.name == "LOCK" } }
+            assert only_marks()?
             std.sys.Fs.write("${DIR}/${name}", good)?
         }
         // One that never rests can't be copied.
         let st = std.sync.Shared.new_mutex<Meddler>(Meddler { db: db.clone(), event: Event.FullSeal, at: 0, calls: 0, every: true })
         defer std.sync.Shared.release_mutex(move st)
         provide { Meddling(st) } { assert no_backup() }
-        for e in std.sys.Fs.list(COPY)? { assert e.name == "LOCK" }
+        assert only_marks()?
         assert backup(DIR, COPY)? > 0
         // Its keys come along, or the copy would be open to all.
         let keys = Vec.new<AccessKey>()
@@ -128,14 +141,16 @@ test "power loss or a failed write during a backup leaves a whole copy or none" 
         let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before: seed == 1 })?
         let n: Option<u64> = try backup(DIR, COPY)
         let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+        let begun = false
+        if std.sys.Fs.exists(COPY)? { for e in std.sys.Fs.list(COPY)? { begun = begun || e.name != "LOCK" } }
         assert spelled_rows(Db.open(DIR, 1000)?)?.view_of() == want(0, 5).view_of()
-        if std.sys.Fs.exists("${COPY}/MANIFEST")? {
+        if begun && !std.sys.Fs.exists("${COPY}/${COPYING}")? {
             whole = whole + 1
             assert spelled_rows(Db.open(COPY, 1000)?)?.view_of() == want(0, 5).view_of()
         } else {
             none = none + 1
             assert n is .None
-            if std.sys.Fs.exists("${COPY}/data.pak")? { let d: Option<Db> = try Db.open(COPY, 1000); assert d is .None }
+            assert !begun || closed(COPY)
         }
     } } }
     assert whole > 20 && none > 20
@@ -147,10 +162,84 @@ test "power loss or a failed write during a backup leaves a whole copy or none" 
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
         if n is .None {
             refused = refused + 1
-            if std.sys.Fs.exists(COPY)? { assert !std.sys.Fs.exists("${COPY}/MANIFEST")? && std.sys.Fs.list(COPY)?.len() <= 1 }
+            if std.sys.Fs.exists("${COPY}/${COPYING}")? { assert only_marks()? }
             assert backup(DIR, COPY)? == 5 * STEP
         }
         assert spelled_rows(Db.open(COPY, 1000)?)?.view_of() == want(0, 5).view_of()
     } }
     assert refused > 8
+}
+
+/// What others do while a backup runs: at the `at`th look at `path`, `bytes` are written to `into`.
+priv struct Other { path: str, at: u64, into: str, bytes: Vec<u8>, calls: u64 }
+
+priv layer Interfering(st: std.sync.Shared<std.sync.Mutex<Other>>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Other, ()>(st, |mut m: Other| {
+            if path == m.path { m.calls = m.calls + 1; if m.calls == m.at { let _ = try std.sys.Fs.write(m.into, m.bytes.clone()) } }
+        })
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+priv fn backup_beside(move o: Other) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } {
+    let st = std.sync.Shared.new_mutex<Other>(move o)
+    defer std.sync.Shared.release_mutex(move st)
+    provide { Interfering(st) } { let n: Option<u64> = try backup_within(DIR, COPY, 3); n }
+}
+
+test "the end of a log is cut off only if it was being written" {
+    provide { std.tasks.PoolTasks } { for cut in [1u64, 11, 12, 300] { provide { std.sys.MemFs } {
+        create(DIR, ["platform", "version"])?
+        let db = Db.open(DIR, 1000)?
+        put_batch(mut db, 0)?
+        let first = std.sys.Fs.read("${DIR}/wal.1")?.len()
+        put_batch(mut db, 1)?
+        let log = std.sys.Fs.read("${DIR}/wal.1")?
+        let part = log[0..first + cut].to_vec()
+        std.sys.Fs.write("${DIR}/wal.1", part)?
+        // Nobody finishes it, so it could be damage.
+        assert no_backup() && only_marks()? && std.sys.Fs.read("${DIR}/wal.1")? == part
+        // It was being written: the copy is that of the moment before.
+        assert backup_beside(Other { path: "${DIR}/wal.1", at: 3, into: "${DIR}/wal.1", bytes: log.clone(), calls: 0 }) == .Some(STEP)
+        assert spelled_rows(Db.open(COPY, 1000)?)?.view_of() == want(0, 1).view_of()
+    } } }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        create(DIR, ["platform", "version"])?
+        let db = Db.open(DIR, 1000)?
+        put_batch(mut db, 0)?
+        put_batch(mut db, 1)?
+        let log = std.sys.Fs.read("${DIR}/wal.1")?
+        for i in 0..40u64 {
+            let bad = log.clone()
+            let at = i * log.len() / 40
+            bad[at] = bad[at] ^ 4
+            std.sys.Fs.write("${DIR}/wal.1", bad)?
+            assert no_backup()
+        }
+    }
+}
+
+test "a failed backup removes only its own files, and none goes inside the database" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        five_batches()?
+        let db = Db.open(DIR, 1000)?
+        db.seal()?
+        let before = std.sys.Fs.list(DIR)?.len()
+        // While it runs, somebody puts a file there: one of their own, or one that is in the way.
+        for name in ["notes", "MANIFEST"] {
+            let n = backup_beside(Other { path: "${DIR}/MANIFEST", at: 2, into: "${COPY}/${name}", bytes: [7], calls: 0 })
+            assert std.sys.Fs.read("${COPY}/${name}")? == [7]
+            if name == "MANIFEST" {
+                assert n is .None && closed(COPY)
+                for e in std.sys.Fs.list(COPY)? { assert e.name == "LOCK" || e.name == COPYING || e.name == name }
+            }
+            std.sys.Fs.remove_tree(COPY)?
+        }
+        for to in [DIR, "${DIR}/", "${DIR}/wal.9", "${DIR}/new/er", "${DIR}/../${DIR}/x"] { let n: Option<u64> = try backup(DIR, to); assert n is .None }
+        assert std.sys.Fs.list(DIR)?.len() == before && Db.rows(Db.open(DIR, 1000)?) == 5 * STEP
+        // A name that only starts alike is fine.
+        assert backup(DIR, "${DIR}-copy")? == 5 * STEP && backup(DIR, "/far/away/copy/")? == 5 * STEP
+    }
 }

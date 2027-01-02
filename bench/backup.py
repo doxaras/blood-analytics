@@ -49,6 +49,7 @@ made = 0; took = []
 while time.time() < stop and not wrong:
     with lock: low, had, left = confirmed, set(there), set(gone)
     t = time.time(); out = engine("backup", D, TO); took.append(time.time() - t)
+    assert os.stat(TO).st_mode & 0o777 == 0o700 and all(os.stat(f"{TO}/{f}").st_mode & 0o77 == 0 for f in os.listdir(TO) if f != "LOCK")
     with lock: high, began = sent, set(leaving)
     x = names(TO); total = x.pop("total"); assert out == f"{total} events copied to {TO}\n" and sum(x.values()) == total, out
     n = sum(c for k, c in x.items() if k[0] != "p"); assert low <= n <= high, (low, n, high)
@@ -64,13 +65,24 @@ engine("backup", D, TO); want = engine("analytics", TO, "report events,users,rev
 assert engine("analytics", D, "report events,users,revenue by name") == want
 shutil.rmtree(D); engine("backup", TO, D); assert engine("analytics", D, "report events,users,revenue by name") == want
 before = files(D); assert run("backup", TO, D).returncode and files(D) == before, "it wrote over a database"
+# A confirmed event that got damaged must not go missing without a word.
+w = max((f for f in before if f.startswith("wal.")), default=None, key=lambda f: int(f[4:]))
+if w and before[w]:
+    b = bytearray(before[w]); b[-5] ^= 1; open(f"{D}/{w}", "wb").write(b); shutil.rmtree(TO); r = run("backup", D, TO)
+    assert r.returncode and "damaged" in r.stderr, r
+    open(f"{D}/{w}", "wb").write(before[w])
 # Killed halfway.
-rnd = random.Random(3); t = time.time(); shutil.rmtree(TO); engine("backup", D, TO); one = time.time() - t; whole = part = 0
+rnd = random.Random(3); t = time.time(); shutil.rmtree(TO); engine("backup", D, TO); one = time.time() - t; whole = part = nothing = 0
 for _ in range(KILLS):
     shutil.rmtree(TO, ignore_errors=True); p = subprocess.Popen(["out/engine", "backup", D, TO], stdout=subprocess.DEVNULL); time.sleep(rnd.uniform(0, one * 1.1)); p.kill(); p.wait()
-    if os.path.exists(TO + "/MANIFEST"): whole += 1; assert engine("analytics", TO, "report events,users,revenue by name") == want
+    left = set(os.listdir(TO)) - {"LOCK"} if os.path.exists(TO) else set()
+    if not left: nothing += 1; continue
+    if "COPYING" not in left: whole += 1; assert engine("analytics", TO, "report events,users,revenue by name") == want
     else: part += 1; assert run("analytics", TO, "report events").returncode
+    if "COPYING" in left:
+        q = subprocess.run(["out/server", "serve", TO, str(PORT)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert q.returncode and "cut short" in q.stderr and set(os.listdir(TO)) - {"LOCK"} == left, q
 assert files(D) == before, "a backup changed the original"
 for d in (D, TO): shutil.rmtree(d, ignore_errors=True)
 print(f"{made} backups beside {confirmed:,} rows inserted and {len(gone)} users deleted, all right; the slowest took {max(took):.2f} s, the slowest insert {slowest[0]:.2f} s")
-print(f"killed {KILLS} times: {whole} copies were whole, {part} were not and did not open")
+print(f"killed {KILLS} times: {whole} copies were whole, {part} were not and did not open, {nothing} had not begun")

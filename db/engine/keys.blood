@@ -38,7 +38,7 @@ pub fn parse_keys(text: str) -> Option<Vec<AccessKey>> {
     .Some(out)
 }
 
-priv fn write_keys(keys: Vec<AccessKey>) -> str {
+fn write_keys(keys: Vec<AccessKey>) -> str {
     let o = "${KEYS_HEAD}\n"
     for k in keys { o.push("${Right.text(k.right)} ${k.hash} ${k.name}\n") }
     o

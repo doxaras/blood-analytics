@@ -5,41 +5,116 @@ namespace engine
 // if MANIFEST is still the same once all files have been opened or read. If a seal or a deletion came in
 // between, start over.
 //
-// A copy is a database like any other. Its MANIFEST comes last, so one that was cut short can't be
-// mistaken for a whole one.
+// A copy is a database like any other. Until it is whole and checked, a file named COPYING is beside it, and
+// nothing opens it.
 
 /// How often to start over. A server seals about once per million rows, so once is rare.
 const TRIES: u64 = 50
+/// How often to look again, 20 ms apart, whether the end of a log was only being written.
+const LOOKS: u64 = 250
 
 /// Copies the database in `dir` to `to`, which must be empty or not exist, and returns the copy's rows.
-/// It has all rows confirmed before this was called, each block and record checked. After a failure `to`
-/// is left empty.
-pub fn backup(dir: str, to: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } {
+/// It has all rows confirmed before this was called, each block and record checked. After a failure nothing
+/// opens `to`, but one can try again.
+pub fn backup(dir: str, to: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } { backup_within(dir, to, LOOKS)? }
+
+fn backup_within(dir: str, to: str, looks: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } {
     if !std.sys.Fs.exists("${dir}/MANIFEST")? { fail DbError { what: "${dir} is not a database" } }
-    if std.sys.Fs.exists(to)? { must_be_empty(to)? }
-    let lock = lock_dir(to)?
+    must_be_whole(dir)?
+    // There, a name such as wal.9 would be taken for a part of the original.
+    let from = std.sys.Fs.resolve(dir)?
+    let at = std.sys.Fs.resolve(to)?
+    if at == from || at.starts_with("${from}/") { fail DbError { what: "${to} is inside ${dir}" } }
+    let above = at[0..last_slash(at)].clone()
+    if std.sys.Fs.exists(at)? { must_be_empty(at)? } else {
+        // Only for the owner, as is all in it: who may read the original can't be told here.
+        if above != "" { std.sys.Fs.make_dir_all(above)? }
+        std.sys.Fs.create_dir_mode(at, 448)?
+    }
+    let lock = lock_dir(at)?
     defer std.sys.Fs.close_quiet(move lock)
     // Again, as another one may have been faster.
-    must_be_empty(to)?
+    must_be_empty(at)?
+    if !std.sys.Fs.exists("${at}/${COPYING}")? { write_new("${at}/${COPYING}", [])? }
+    sync_dir(at)?
+    sync_dir(if above == "" { "/" } else { above })?
+    let mine = Vec.new<str>()
     try {
-        for _ in 0..TRIES { if copy_once(dir, to)? is .Some(n) { return n } }
+        for _ in 0..TRIES {
+            if copy_once(dir, at, looks, mut mine)? is .Some(n) {
+                std.sys.Fs.remove("${at}/${COPYING}")?
+                sync_dir(at)?
+                return n
+            }
+        }
         fail DbError { what: "${dir} kept changing; try again" }
     } catch {
-        std.sys.IoError { kind, path } => { clear(to); fail std.sys.IoError { kind, path } },
-        DbError { what } => { clear(to); fail DbError { what } },
+        std.sys.IoError { kind, path } => { clear(at, mine); fail std.sys.IoError { kind, path } },
+        DbError { what } => { clear(at, mine); fail DbError { what } },
     }
 }
 
-priv fn must_be_empty(to: str) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
-    for e in std.sys.Fs.list(to)? { if e.name != "LOCK" { fail DbError { what: "${to} is not empty" } } }
+/// In a resolved path, which starts with one.
+priv fn last_slash(path: str) -> u64 {
+    let b = std.bytes.of_str(path)
+    let i = b.len()
+    while i > 0 { i = i - 1; if b[i] == 47 { return i } }
+    0
 }
 
-/// Removes what this process wrote: nothing else was there. MANIFEST goes first.
-priv fn clear(to: str) needs { std.sys.Fs } {
+priv fn must_be_empty(to: str) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    for e in std.sys.Fs.list(to)? { if e.name != "LOCK" && e.name != COPYING { fail DbError { what: "${to} is not empty" } } }
+}
+
+/// Removes the files that this process wrote, as others may have put something there. COPYING stays.
+priv fn clear(to: str, mine: Vec<str>) needs { std.sys.Fs } {
+    for name in mine { let _ = try std.sys.Fs.remove("${to}/${name}") }
+}
+
+/// Writes and syncs a new file that only the owner may read.
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     try {
-        if std.sys.Fs.exists("${to}/MANIFEST")? { std.sys.Fs.remove("${to}/MANIFEST")?; sync_dir(to)? }
-        for e in std.sys.Fs.list(to)? { if e.name != "LOCK" { std.sys.Fs.remove("${to}/${e.name}")? } }
-    } catch { std.sys.IoError { .. } => () }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let why = match kind {
+                std.sys.IoKind.Other { code } => if code == 28 { "the disk is full" } else { "error ${code}" },
+                std.sys.IoKind.Denied | std.sys.IoKind.NotPermitted => "not allowed",
+                std.sys.IoKind.Exists => "it exists already",
+                _ => "I/O error",
+            }
+            fail DbError { what: "can't write ${path}: ${why}" }
+        }
+    }
+}
+
+priv fn save(to: str, name: str, bytes: [u8], mut mine: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    if std.sys.Fs.exists("${to}/${name}")? { fail DbError { what: "${to} is no longer empty" } }
+    mine.push(name.clone())
+    write_new("${to}/${name}", bytes)?
+}
+
+/// The length of the whole records at the start of a log.
+priv fn whole_records(d: [u8], props: u64) -> u64 {
+    let at: u64 = 0
+    while wal_at(d, at, props) is .Some(n) { at = at + WAL_HEAD + n }
+    at
+}
+
+/// Whether the bytes of log `n` from `end` on are a record that was still being written: then it is whole soon.
+/// Otherwise they may be confirmed rows that got damaged, which opening the copy would silently drop. `None`
+/// if the log is gone.
+priv fn becomes_whole(dir: str, n: u64, end: u64, props: u64, looks: u64) -> Option<bool> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    for _ in 0..looks {
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+        if !std.sys.Fs.exists("${dir}/wal.${n}")? { return .None }
+        let d = std.sys.Fs.read("${dir}/wal.${n}") catch { std.sys.IoError { kind, path } => { if kind is std.sys.IoKind.NotFound { return .None }; fail std.sys.IoError { kind, path } } }
+        if wal_at(d, end, props) is .Some(_) { return .Some(true) }
+    }
+    .Some(false)
 }
 
 /// The small files of one moment. Of the last log the end may be a record that was being written.
@@ -65,7 +140,7 @@ priv fn read_small(dir: str, epoch: u64, p: Packs) -> Small needs { std.sys.Fs }
 }
 
 /// `None` if the database moved on before everything was in hand.
-priv fn copy_once(dir: str, to: str) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } {
+priv fn copy_once(dir: str, to: str, looks: u64, mut mine: Vec<str>) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } {
     let m = std.sys.Fs.read("${dir}/MANIFEST")?
     let (epoch, p, names, past) = parse_manifest(m) ?? fail manifest_error(m)
     let data = map_pak(dir, p) catch {
@@ -77,6 +152,19 @@ priv fn copy_once(dir: str, to: str) -> Option<u64> needs { std.sys.Fs, std.task
         DbError { what } => { if std.sys.Fs.read("${dir}/MANIFEST")? != m { return .None }; fail DbError { what } },
     }
     if std.sys.Fs.read("${dir}/MANIFEST")? != m { return .None }
+
+    let ends = Vec.new<u64>()
+    for i in 0..small.logs.len() {
+        let end = whole_records(small.logs[i].1, names.len())
+        ends.push(end)
+        if end == small.logs[i].1.len() { continue }
+        let n = small.logs[i].0
+        // Only the last one can still be growing.
+        let grows = if i + 1 < small.logs.len() { false } else {
+            match becomes_whole(dir, n, end, names.len(), looks)? { .Some(b) => b, .None => { return .None } }
+        }
+        if !grows { fail DbError { what: "${dir}/wal.${n} is damaged at byte ${end}, or a crash cut off its last record, so there is no backup. Opening the database, as the server does, drops that record" } }
+    }
 
     // From here on nothing that happens to the original matters.
     if data.view_of().len() < p.data_len { fail DbError { what: "data.pak is ${data.view_of().len()} bytes, expected ${p.data_len}" } }
@@ -91,17 +179,15 @@ priv fn copy_once(dir: str, to: str) -> Option<u64> needs { std.sys.Fs, std.task
         ok
     })
     for ok in sound { if !ok { fail DbError { what: "a block is damaged, so there is no backup" } } }
-    if p.data_len > 0 { put(pak_path(to, "data", p.gen), std.sys.OpenHow.CreateNew, data.view_of()[0..p.data_len])? }
-    if p.index_len > 0 { put(pak_path(to, "index", p.gen), std.sys.OpenHow.CreateNew, small.index)? }
-    if p.ids_len > 0 { put("${to}/ids.pak", std.sys.OpenHow.CreateNew, small.ids)? }
-    if p.dict_len > 0 { put(pak_path(to, "dict", p.gen), std.sys.OpenHow.CreateNew, small.dict)? }
-    for (n, d) in small.logs { put("${to}/wal.${n}", std.sys.OpenHow.CreateNew, d)? }
+    if p.data_len > 0 { save(to, pak_name("data", p.gen), data.view_of()[0..p.data_len], mut mine)? }
+    if p.index_len > 0 { save(to, pak_name("index", p.gen), small.index, mut mine)? }
+    if p.ids_len > 0 { save(to, "ids.pak", small.ids, mut mine)? }
+    if p.dict_len > 0 { save(to, pak_name("dict", p.gen), small.dict, mut mine)? }
+    for i in 0..ends.len() { save(to, "wal.${small.logs[i].0}", small.logs[i].1[0..ends[i]], mut mine)? }
     // Without its keys, a copy put in the original's place would be open to everybody.
-    if read_keys(dir)? is .Some(keys) { save_keys(to, keys)? }
+    if read_keys(dir)? is .Some(keys) { save(to, "KEYS", std.bytes.of_str(write_keys(keys)), mut mine)? }
+    save(to, "MANIFEST", m, mut mine)?
     sync_dir(to)?
-    put("${to}/MANIFEST.next", std.sys.OpenHow.CreateNew, m)?
-    std.sys.Fs.rename("${to}/MANIFEST.next", "${to}/MANIFEST")?
-    sync_dir(to)?
-    // Opening checks the other files and cuts off a record that was being written.
-    .Some(Db.rows(Db.open(to, std.u64.MAX)?))
+    // Opening checks the other files.
+    .Some(Db.rows(open_any(to, std.u64.MAX)?))
 }

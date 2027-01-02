@@ -158,6 +158,14 @@ fn put(path: str, how: std.sys.OpenHow, bytes: [u8]) needs { std.sys.Fs } fails 
     std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
 }
 
+/// In a directory as long as it isn't a whole copy of a database.
+const COPYING: str = "COPYING"
+
+/// Without this, a copy of which there is nothing yet would be taken for a new database, open to all.
+fn must_be_whole(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    if std.sys.Fs.exists("${dir}/${COPYING}")? { fail DbError { what: "${dir} is a backup that was cut short or failed; delete it, and make a new one" } }
+}
+
 /// Cuts `path` to `len` bytes and syncs it, so that what recovery saw is what stays.
 priv fn trim(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     if !std.sys.Fs.exists(path)? {
@@ -271,7 +279,9 @@ fn manifest_error(m: [u8]) -> DbError {
 }
 
 /// Where a packed file is.
-pub fn pak_path(dir: str, name: str, gen: u64) -> str { if gen == 0 { "${dir}/${name}.pak" } else { "${dir}/${name}.${gen}.pak" } }
+pub fn pak_path(dir: str, name: str, gen: u64) -> str { "${dir}/${pak_name(name, gen)}" }
+
+fn pak_name(name: str, gen: u64) -> str { if gen == 0 { "${name}.pak" } else { "${name}.${gen}.pak" } }
 
 /// The number in the name of a data, index or dict file.
 priv fn pak_number(name: str) -> Option<u64> {
@@ -290,6 +300,7 @@ fn remove_paks(dir: str, keep: u64) needs { std.sys.Fs } fails { std.sys.IoError
 /// How many properties the database in `dir` has, its index, ready for `table_with_props`, and the path of its data. Only
 /// for a database at rest: what `Db.open` would repair stays as it is.
 pub fn index_in(dir: str) -> (u64, std.bytes.Bytes, str) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    must_be_whole(dir)?
     let m = std.sys.Fs.read("${dir}/MANIFEST")?
     let (_, p, names, past) = parse_manifest(m) ?? fail manifest_error(m)
     (names.len(), read_index(dir, p, past, names.len())?, pak_path(dir, "data", p.gen))
@@ -309,6 +320,7 @@ pub fn read_index(dir: str, p: Packs, past: Past, props: u64) -> std.bytes.Bytes
 pub fn create(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     if bad_names(names) is .Some(what) { fail DbError { what } }
     std.sys.Fs.make_dir_all(dir)?
+    must_be_whole(dir)?
     // Before the first seal only a log holds the rows, and under other names it would look damaged and be cut.
     for e in std.sys.Fs.list(dir)? {
         if e.name == "MANIFEST" || e.name.ends_with(".pak") || log_number(e.name) is .Some(_) { fail DbError { what: "${dir} already holds a database" } }
@@ -326,7 +338,7 @@ pub fn adopt(dir: str, data_len: u64, index_len: u64, index_crc: u32) needs { st
 // length of the new texts comes before the IDs, and those columns and the texts come last. ----
 
 priv const WAL_MAGIC: u32 = 0x324c_4157
-priv const WAL_HEAD: u64 = 12
+const WAL_HEAD: u64 = 12
 /// The fixed part of a payload.
 priv fn body_head(props: u64) -> u64 { if props == 0 { 32 } else { 40 } }
 priv const ID_BYTES: u64 = 16
@@ -362,7 +374,7 @@ priv fn wal_record(epoch: u64, first: u64, c: Chunk, ids: [BatchId], texts: [u8]
 }
 
 /// The payload length of the whole, valid record at `d[at..]`, if there is one.
-priv fn wal_at(d: [u8], at: u64, props: u64) -> Option<u64> {
+fn wal_at(d: [u8], at: u64, props: u64) -> Option<u64> {
     if at + WAL_HEAD > d.len() || std.bytes.load_u32_le(d, at) != WAL_MAGIC { return .None }
     let n = std.bytes.load_u32_le(d, at + 4).to_u64()
     if n < body_head(props) || at + WAL_HEAD + n > d.len() { return .None }
@@ -417,6 +429,12 @@ priv fn replay(mut db: Db, d: [u8]) -> u64 fails { DbError } {
 
 /// Opens or creates the database in `dir`, recovering from any crash.
 pub fn Db.open(dir: str, seal_rows: u64) -> Db needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    must_be_whole(dir)?
+    open_any(dir, seal_rows)?
+}
+
+/// Also opens a copy that isn't confirmed yet.
+fn open_any(dir: str, seal_rows: u64) -> Db needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     std.sys.Fs.make_dir_all(dir)?
     let db = new_db(dir, seal_rows)
     let logs = Vec.new<u64>()
