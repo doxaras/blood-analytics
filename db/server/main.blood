@@ -5,9 +5,13 @@ const QUERY: u32 = 2
 const STATS: u32 = 3
 const SQL: u32 = 4
 const ANALYTICS: u32 = 5
+const DELETE: u32 = 6
+const MERGE: u32 = 7
 /// Longest SQL text.
 const MAX_SQL: u64 = 65536
 const MAX_BODY: u64 = 8388608
+/// Longest list of users to delete.
+const MAX_REMOVAL: u64 = 131072
 /// Requests waiting for a flush at the same time, each on its own thread. More get a 503.
 const WORKERS: u64 = 176
 /// Queries that look at more rows than this are large.
@@ -28,14 +32,14 @@ priv layer Routes(access: std.sync.Shared<std.sync.Mutex<Access>>): http.Exchang
     /// Comes before the body, so strangers can't send one.
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         let key: Option<str> = match req.header("Authorization") { .Some(h) => bearer(h), .None => .None }
-        let want: engine.Right = if meta.route_id == INSERT { .Write } else { .Read }
+        let want: engine.Right = if meta.route_id == INSERT { .Write } else if meta.route_id == DELETE || meta.route_id == MERGE { .Admin } else { .Read }
         let web = foreign(req.header("Origin"), req.header("Host"))
         let now = std.perf.now_ns()
         match std.sync.Shared.with_mutex(access, |mut a: Access| -> Option<u16> { Access.refuse(mut a, key, want, web, now) }) {
             .None => .Proceed,
             .Some(WEB) => .Reply(http.Response.text(WEB, "without keys, only programs on this machine may ask, by the name localhost, and no web pages\n")),
             .Some(401) => .Reply(http.Response.text(401u16, "a valid key is needed, as in: Authorization: Bearer KEY\n").with_header("WWW-Authenticate", "Bearer")),
-            .Some(s) => .Reply(http.Response.text(s, "this key may not do that\n")),
+            .Some(s) => .Reply(http.Response.text(s, if want == engine.Right.Admin { "this needs an admin key\n" } else { "this key may not do that\n" })),
         }
     }
 
@@ -44,6 +48,8 @@ priv layer Routes(access: std.sync.Shared<std.sync.Mutex<Access>>): http.Exchang
         b.add_with_plan(http.Method.Get, "/q/{n}", QUERY, http.BodyPlan.Worker {})?
         b.add_with_plan(http.Method.Post, "/query", SQL, http.BodyPlan.Worker { max_bytes: .Some(MAX_SQL) })?
         b.add_with_plan(http.Method.Post, "/analytics", ANALYTICS, http.BodyPlan.Worker { max_bytes: .Some(MAX_SQL) })?
+        b.add_with_plan(http.Method.Post, "/delete", DELETE, http.BodyPlan.Worker { max_bytes: .Some(MAX_REMOVAL) })?
+        b.add_with_plan(http.Method.Post, "/merge", MERGE, http.BodyPlan.Worker { max_bytes: .Some(0) })?
         b.add_with_plan(http.Method.Get, "/stats", STATS, http.BodyPlan.Worker {})?
     }
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -52,7 +58,7 @@ priv layer Routes(access: std.sync.Shared<std.sync.Mutex<Access>>): http.Exchang
 }
 
 /// Relative ranges like `last=7d` count back from the newest row, so one far in the future would
-/// move them all, and rows can't be deleted.
+/// move them all.
 const MAX_AHEAD_MS: u64 = 86400000
 
 /// The properties that an insert says its rows have, from `?properties=platform,campaign`. Anything
@@ -69,6 +75,35 @@ priv fn given(req: http.Request) -> Option<Vec<str>> fails { engine.BadRows } {
     .Some(out)
 }
 
+/// Hands a job to the committer and waits for its answer. `None` if the server is stopping.
+priv fn commit(jobs: std.sync.Channel<Job>, move rows: engine.Batch, id: Option<engine.BatchId>, move remove: Option<engine.Removal>) -> Option<Reply> {
+    let done = std.sync.Channel.new<Reply>(1)
+    defer std.sync.Channel.release(move done)
+    match jobs.send(Job { rows, id, remove, reply: done.sink() }) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
+            let Job { reply, .. } = move item
+            std.sync.Sink.release(move reply)
+            return .None
+        }
+    }
+    .Some(done.recv() ?? Reply.Failed)
+}
+
+/// Deletes the events that `text` describes, or only merges blocks.
+priv fn delete(jobs: std.sync.Channel<Job>, text: Option<str>) -> http.Response needs { std.sys.Clock } {
+    let what = engine.Removal.nothing()
+    if text is .Some(s) {
+        what = engine.Removal.parse(s, (std.time.wall_ns() / 1000000).to_u64()) catch { engine.DbError { what } => return http.Response.text(400u16, "${what}\n") }
+    }
+    match commit(jobs, engine.Batch.plain(engine.empty_chunk()), .None, .Some(what)) {
+        .Some(Reply.Removed(n)) => http.Response.text(200u16, "deleted ${n}\n"),
+        .Some(Reply.Refused(why)) => http.Response.text(503u16, "${why}\n"),
+        .None => http.Response.text(503u16, "shutting down\n"),
+        _ => http.Response.text(503u16, "not confirmed; try again\n"),
+    }
+}
+
 priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, names: Vec<str>, first: u64) -> http.Response needs { std.sys.Clock } {
     let rows = try { engine.read_named(req.body_bytes(), given(req)?, names, first)? } catch { engine.BadRows { what } => return http.Response.text(400u16, "${what}\n") }
     let n = rows.rows.kind.len()
@@ -76,20 +111,11 @@ priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, names: Vec<str>, 
     let limit = (std.time.wall_ns() / 1000000).to_u64() + MAX_AHEAD_MS
     for i in 0..n { if engine.u64_at(rows.rows.ts, i) > limit { return http.Response.text(400u16, "ts is more than a day ahead of the server's clock\n") } }
     let id: Option<engine.BatchId> = if req.header("Idempotency-Key") is .Some(k) { .Some(engine.BatchId.of(std.bytes.of_str(k))) } else { .None }
-    let done = std.sync.Channel.new<Reply>(1)
-    defer std.sync.Channel.release(move done)
-    match jobs.send(Job { rows, id, reply: done.sink() }) {
-        .Ok(_) => (),
-        .Err(std.sync.SendError.Closed { item }) | .Err(std.sync.SendError.Full { item }) => {
-            let Job { rows: _, id: _, reply } = move item
-            std.sync.Sink.release(move reply)
-            return http.Response.text(503u16, "shutting down\n")
-        }
-    }
-    match (try done.recv()) {
-        .Ok(Reply.Stored) => http.Response.text(200u16, "stored ${n}\n"),
-        .Ok(Reply.TooManyTexts) => http.Response.text(400u16, "a property would have more than ${engine.MAX_TEXTS - 1} different texts\n"),
-        .Ok(Reply.Duplicate) => http.Response.text(200u16, "duplicate\n"),
+    match commit(jobs, move rows, id, .None) {
+        .None => http.Response.text(503u16, "shutting down\n"),
+        .Some(Reply.Stored) => http.Response.text(200u16, "stored ${n}\n"),
+        .Some(Reply.TooManyTexts) => http.Response.text(400u16, "a property would have more than ${engine.MAX_TEXTS - 1} different texts\n"),
+        .Some(Reply.Duplicate) => http.Response.text(200u16, "duplicate\n"),
         _ => http.Response.text(503u16, "not confirmed; retry with the same Idempotency-Key\n"),
     }
 }
@@ -132,6 +158,8 @@ priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mute
                 let text = std.bytes.to_str(req.body_bytes()) ?? ""
                 ask(gates, live, ANALYZE, text, seconds)
             }
+            DELETE => delete(jobs, .Some(std.bytes.to_str(req.body_bytes()) ?? "")),
+            MERGE => delete(jobs, .None),
             _ => {
                 let s = std.sync.Shared.with_mutex(live, |mut l: Live| -> Stats { l.stats })
                 http.Response.text(200u16, "rows ${s.rows}\nbatches ${s.batches}\nflushes ${s.flushes}\nduplicates ${s.duplicates}\n")
@@ -159,7 +187,7 @@ priv fn serve(dir: str, port: u16, listen: std.sys.Ipv4Addr, seconds: u64, need_
     defer std.sync.Shared.release_mutex_with(move live, |move l: Live| { l.close() })
     let jobs = std.sync.Channel.new<Job>(WORKERS)
     defer std.sync.Channel.close_drain(move jobs, |move j: Job| {
-        let Job { rows: _, id: _, reply } = move j
+        let Job { reply, .. } = move j
         std.sync.Sink.release(move reply)
     })
     let gates = std.sync.Shared.new<Gates>(Gates { large: Gate.new(LARGE_RUNNING, LARGE_WAITING), small: Gate.new(SMALL_RUNNING, SMALL_WAITING) })

@@ -80,7 +80,7 @@ pub fn user_set(t: Table, lists: Vec<Vec<u32>>, flip: bool) -> UserSet {
 
 @inline(always) priv fn is_everyone(s: UserSet) -> bool { s.flip && s.bits.len() == 0 && s.table.len() == 0 }
 
-@inline(always) priv fn has_user(s: UserSet, u: u32) -> bool {
+@inline(always) fn has_user(s: UserSet, u: u32) -> bool {
     if s.bits.len() > 0 { return ((s.bits[(u >> 6).to_u64()] >> (u & 63).to_u64()) & 1 == 1) != s.flip }
     if s.table.len() == 0 { return s.flip }
     let x = mix_seeded(u.to_u64(), s.seed)

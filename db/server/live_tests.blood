@@ -2,13 +2,12 @@ namespace server
 
 /// A database with one property and nothing on disk.
 priv fn bare() -> Live {
-    let spare = Vec.new_linear<std.ReadMap>()
     let c = engine.empty_chunk()
     c.props.push(std.bytes.Bytes.new())
     let segs = Vec.new<Segment>()
     segs.push(Segment.of(1, c))
     Live {
-        sealed: std.sync.Shared.new_mutex(Sealed { dir: "none", data: false, index: std.bytes.Bytes.new(), spare: move spare }), segs, props: 1,
+        sealed: std.sync.Shared.new_mutex(Sealed { file: Vec.new_linear<std.os.Fd>(), index: std.bytes.Bytes.new(), spare: Vec.new_linear<std.ReadMap>() }), segs, props: 1,
         dict: std.sync.Shared.new_mutex<engine.Dict>(engine.Dict.new(["version"])), fresh: std.bytes.Bytes.new(),
         stats: Stats { rows: 0, batches: 0, flushes: 0, duplicates: 0 }, words: std.sync.Shared.new_atomic<u64>(0),
     }

@@ -1,0 +1,344 @@
+namespace engine
+
+// Deleting events, on simulated disks. Rows are those of `mixed` in db_tests.blood, where each batch
+// has a text of its own, so that deleting it must also take the text away.
+
+/// The rows of `c` that stay, one by one.
+priv fn without(c: Chunk, what: Removal) -> Chunk {
+    let out = with_props(empty_chunk(), c.props.len())
+    for i in 0..c.kind.len() {
+        if u64_at(c.ts, i) >= what.before && !what.users.contains(u32_at(c.user, i)) { add_rows(mut out, slice_rows(c, i, i + 1)) }
+    }
+    out
+}
+
+priv fn spelled_rows(db: Db) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    write_rows(Batch { rows: Db.read_all(db)?, texts: db.dict.texts.clone() })
+}
+
+priv fn holds(hay: [u8], needle: str) -> bool {
+    let n: [u8] = needle
+    for i in 0..hay.len() + 1 - std.num.min(n.len(), hay.len() + 1) { if hay[i..i + n.len()] == n { return true } }
+    false
+}
+
+priv fn wont_open() -> bool needs { std.sys.Fs } { let d: Option<Db> = try Db.open(DIR, 1000); d is .None }
+
+priv fn refuses(mut db: Db, what: Removal) -> bool needs { std.sys.Fs, std.tasks.Tasks } { let n: Option<u64> = try db.remove(what); n is .None }
+
+/// The time of batch 3's first row: the first three batches go.
+priv fn cut() -> Removal { Removal { users: Vec.new<u32>(), before: u64_at(mixed(3).rows.ts, 0) } }
+
+priv fn want(from: u64, to: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for k in from..to { o.push_bytes(write_rows(mixed(k))) }
+    o
+}
+
+priv fn put_batch(mut db: Db, k: u64) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    let c = Db.take(mut db, mixed(k)) ?? fail DbError { what: "too many texts" }
+    db.append_ids(c, [BatchId { hi: k, lo: 1 }])?
+}
+
+/// Five batches: two packed, one in a log whose seal was killed, two in the next log.
+priv fn five_batches() needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    create(DIR, ["platform", "version"])?
+    let db = Db.open(DIR, 1000)?
+    put_batch(mut db, 0)?
+    put_batch(mut db, 1)?
+    db.seal()?
+    put_batch(mut db, 2)?
+    let _ = Db.start_seal(mut db)?
+    put_batch(mut db, 3)?
+    put_batch(mut db, 4)?
+}
+
+/// Deletes batches 0 to 2, adds one, deletes again. `said` counts the steps that were confirmed.
+priv fn delete_some(said: std.sync.Shared<std.sync.Mutex<u64>>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    try {
+        let db = Db.open(DIR, 1000)?
+        let n = db.remove(cut())?
+        assert n == 3 * STEP || n == 0
+        std.sync.Shared.with_mutex<u64, ()>(said, |mut m: u64| { m = 1 })
+        put_batch(mut db, 5)?
+        std.sync.Shared.with_mutex<u64, ()>(said, |mut m: u64| { m = 2 })
+        assert db.remove(Removal { users: Vec.new<u32>(), before: u64_at(mixed(4).rows.ts, 0) })? == STEP
+        std.sync.Shared.with_mutex<u64, ()>(said, |mut m: u64| { m = 3 })
+    } catch { DbError { what } => fail std.sys.io_of(5, what), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+/// Each deletion happened whole or not at all, and a confirmed one left nothing behind.
+priv fn deleted_ok(said: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    try {
+        let db = Db.open(DIR, 1000)?
+        let got = spelled_rows(db)?
+        let ok = false
+        // What may be there after each confirmed step, or the one after it.
+        let states: [(u64, u64); 4] = [(0, 5), (3, 5), (3, 6), (4, 6)]
+        for s in said..std.num.min(said + 2, 4) { ok = ok || got.view_of() == want(states[s].0, states[s].1).view_of() }
+        if !ok { return false }
+        for k in 0..5u64 { if !db.seen(BatchId { hi: k, lo: 1 }) { return false } }
+        // Neither rows nor texts of what is gone are in any file.
+        let first: u64 = if got.view_of() == want(0, 5).view_of() { 0 } else if db.sealed + db.mem.kind.len() == 3 * STEP { 3 } else if got.view_of() == want(3, 5).view_of() { 3 } else { 4 }
+        for e in std.sys.Fs.list(DIR)? {
+            let bytes = std.sys.Fs.read("${DIR}/${e.name}")?
+            for k in 0..first { for p in 0..2u64 { if holds(bytes, "batch ${k} of ${p}") { return false } } }
+        }
+        let paks: u64 = 0
+        for e in std.sys.Fs.list(DIR)? { if e.name.starts_with("data.") { paks = paks + 1 } }
+        if paks > 1 { return false }
+        // It still takes rows, texts and deletions.
+        put_batch(mut db, 9)?
+        let _ = db.remove(Removal { users: Vec.new<u32>(), before: u64_at(mixed(9).rows.ts, 0) })?
+        let again = Db.open(DIR, 1000)?
+        spelled_rows(again)?.view_of() == want(9, 10).view_of() && again.dict.texts[0].contains_str("batch 9 of 0")
+    } catch { DbError { .. } => false, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+priv fn said_so(s: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 { std.sync.Shared.with_mutex(s, |mut m: u64| -> u64 { m }) }
+
+priv layer Deleting(): std.sim.CutSweepTarget needs { std.sys.Fs, std.tasks.Tasks } {
+    let said: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn setup() fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<u64, ()>(said, |mut m: u64| { m = 0 })
+        try { five_batches()? } catch { DbError { what } => fail std.sys.io_of(5, what), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+    }
+    fn run() fails { std.sys.IoError } { delete_some(said)? }
+    fn verify() -> bool fails { std.sys.IoError } { deleted_ok(said_so(said))? }
+}
+
+test "power loss while deleting leaves all of the events or none, and no trace once confirmed" {
+    let s = provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, Deleting } { std.sim.sim_fs_cut_sweep()? }
+    assert s.baseline()
+    assert s.first_bad() == (0u64, false)
+    assert s.passed() && s.edges() > 40
+}
+
+test "a kill while deleting, then a power loss during recovery" {
+    let finished = false
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs } {
+        let said = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move said)
+        for k in 1..200u64 {
+            for j in 0..12u64 { for seed in 0..3u64 {
+                let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+                std.sync.Shared.with_mutex<u64, ()>(said, |mut m: u64| { m = 0 })
+                provide { StrictNames } {
+                    five_batches()?
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: k, before: false })?
+                    if (try delete_some(said)).is_ok() { finished = true }
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: j, before: true })?
+                    let _ = wont_open()
+                }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                assert deleted_ok(said_so(said))?
+            } }
+            if finished { break }
+        }
+    }
+    assert finished
+}
+
+test "a failed write while deleting: the database goes on, or says that it can't" {
+    let refused: u64 = 0
+    let broke: u64 = 0
+    for at in 1..60u64 { provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs } {
+        five_batches()?
+        let db = Db.open(DIR, 1000)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, drop_dirty_on_sync_eio: true })
+        let n: Option<u64> = try { .Some(db.remove(cut())?) } catch { DbError { .. } => .None, std.sys.IoError { .. } => .None }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        if n is .None && !db.broken {
+            refused = refused + 1
+            // As if nothing had happened, or only the old files were still to be removed.
+            let now = spelled_rows(db)?
+            assert now.view_of() == want(0, 5).view_of() || now.view_of() == want(3, 5).view_of()
+            // The unfinished copy is gone, and the next rows are really stored.
+            if db.packs.gen == 0 { for e in std.sys.Fs.list(DIR)? { assert !e.name.ends_with(".1.pak") } }
+            let clone = db.clone()
+            put_batch(mut clone, 8)?
+            now.push_bytes(want(8, 9))
+            assert spelled_rows(Db.open(DIR, 1000)?)?.view_of() == now.view_of()
+            db = Db.open(DIR, 1000)?
+            assert db.remove(Removal { users: Vec.new<u32>(), before: 0 })? == 0
+            let _ = db.remove(cut())?
+            for e in std.sys.Fs.list(DIR)? { assert !holds(std.sys.Fs.read("${DIR}/${e.name}")?, "batch 1 of 0") }
+            let rest = want(3, 5)
+            rest.push_bytes(want(8, 9))
+            assert spelled_rows(db)?.view_of() == rest.view_of()
+            continue
+        }
+        if n is .None && db.broken {
+            broke = broke + 1
+            assert refuses(mut db, cut())
+            let more: Option<()> = try put_batch(mut db, 7)
+            assert more is .None
+        }
+        assert deleted_ok(if n is .Some(_) { 1u64 } else { 0u64 })?
+    } }
+    assert refused > 5 && broke > 2
+}
+
+/// Rows at random: late, at the same time, with users up to the largest number and few texts.
+priv fn random_rows(seed: u64, n: u64, users: u64, texts: u64) -> Batch {
+    let b = Batch { rows: empty_chunk(), texts: [no_texts(), no_texts()] }
+    b.rows.props = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    for p in 0..2u64 { for i in 1..texts { b.texts[p].insert("${seed % 7}-${i}", i.to_u32()) } }
+    for i in 0..n {
+        let x = mix64(seed * 1000003 + i)
+        let y = mix64(x)
+        b.rows.ts.push_u64_le(1700000000000 + (if x % 4 == 0 { x >> 8 & 1023 } else { seed * 20 + i / 3 }))
+        let u = y % users
+        b.rows.user.push_u32_le(if u == 0 { std.u32.MAX } else { (u - 1).to_u32() })
+        b.rows.kind.push_byte((x >> 20 & 7).to_u8()); b.rows.country.push_byte((x >> 24 & 63).to_u8())
+        b.rows.dur.push_u32_le((x >> 32).to_u32()); b.rows.price.push_u32_le(i.to_u32())
+        for p in 0..2u64 { b.rows.props[p].push_u32_le(((y >> (20 + p * 8)) % texts).to_u32()) }
+    }
+    b
+}
+
+priv fn sorted_lines(db: Db, c: Chunk) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ks: [u8] = c.kind.view_of()
+    let cs: [u8] = c.country.view_of()
+    for i in 0..c.kind.len() {
+        let s = "${u64_at(c.ts, i)} ${u32_at(c.user, i)} ${ks[i]} ${cs[i]} ${u32_at(c.dur, i)} ${u32_at(c.price, i)}"
+        for p in 0..c.props.len() { s.push("|${db.dict.texts[p].keys_view()[u32_at(c.props[p], i).to_u64()]}") }
+        out.push(s)
+    }
+    out.sort()
+    out
+}
+
+test "deleting keeps exactly the other rows and merges blocks, whatever their sizes and order" {
+    provide { std.tasks.PoolTasks } { for round in 0..40u64 { provide { std.sys.MemFs } {
+        // Half of the time some rows are from before the properties, and few users means a bitmap.
+        if round % 2 == 0 { create(DIR, ["a", "b"])? }
+        let db = Db.open(DIR, 1000000)?
+        if round % 2 == 1 {
+            let old = random_rows(round + 500, 300, 20, 2).rows
+            old.props = Vec.new<std.bytes.Bytes>()
+            db.append(old)?
+            db.seal()?
+            Db.add_props(mut db, ["a", "b"])?
+        }
+        for k in 0..30 + round % 5 {
+            let b = random_rows(round * 100 + k, 1 + mix64(round + k) % 400, 20, 2 + k % 5)
+            if round % 4 < 2 { for i in 0..b.rows.kind.len() { if u32_at(b.rows.user, i) == std.u32.MAX { b.rows.user.put_u32_le(i * 4, 19) } } }
+            let c = db.take(b) ?? fail DbError { what: "too many texts" }
+            db.append(c)?
+            if k % 3 > 0 { db.seal()? }
+        }
+        let pace = Pace { blocks: 1 + round % 6, waiting: if round % 3 == 0 { 500 } else { 1000000 }, full: 1 + round * 37 % 200 }
+        for step in 0..3u64 {
+            let what = match step {
+                0 => Removal { users: [3u32, 19, std.u32.MAX, 4000000000], before: 0 },
+                1 => Removal { users: Vec.new<u32>(), before: 1700000000000 + 300 },
+                _ => Removal.nothing(),
+            }
+            let all = Db.read_all(db)?
+            let rest = without(all, what)
+            let lines = sorted_lines(db, rest)
+            assert remove_at(mut db, what, pace)? == all.kind.len() - rest.kind.len()
+            for d in [db.clone(), Db.open(DIR, 1000000)?] {
+                let now = Db.read_all(d)?
+                assert sorted_lines(d, now) == lines && Db.rows(d) == lines.len()
+                // No text is left that no row has.
+                for p in 0..2u64 {
+                    let used = Set.new<u32>()
+                    let _ = used.insert(0)
+                    for i in 0..now.kind.len() { let _ = used.insert(u32_at(now.props[p], i)) }
+                    assert used.len() == d.dict.texts[p].len()
+                }
+            }
+            // Unless too many rows had to wait, blocks are full and don't overlap.
+            let (props, index, path) = index_in(DIR)?
+            let data = std.sys.Fs.read(path)?
+            let t = table_with_props(data, index, index.len() / entry_len(props), data, props)
+            for b in 0..blocks(t) {
+                assert block_ok(t, b)
+                if b + 1 < blocks(t) && pace.waiting > 500 { assert block_rows(t, b) == pace.full && zone(t, b, 1) <= zone(t, b + 1, 0) }
+            }
+            // Adding a property and rows afterwards works as ever.
+            if step == 1 && round % 5 == 0 { Db.add_props(mut db, ["c"])?; Db.rename_prop(mut db, "c", "d")? }
+        }
+        assert db.past.first == (if round % 2 == 0 { 2u64 } else { 0u64 })
+        // Everything may go.
+        let n = Db.rows(db)
+        assert db.remove(Removal { users: Vec.new<u32>(), before: MAX_TS })? == n
+        let empty = Db.open(DIR, 1000)?
+        assert Db.rows(empty) == 0 && empty.dict.size() == empty.dict.names.len()
+        empty.append(rows(0, 9))?
+        empty.seal()?
+        assert Db.rows(Db.open(DIR, 1000)?) == 9
+    } } }
+}
+
+/// A disk on which packed files can't be removed.
+priv layer Stuck(): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } { if path.ends_with(".pak") { fail std.sys.io_of(5, path) }; std.sys.Fs.remove(path)? }
+    ..
+}
+
+test "files that could not be removed go with the next deletion or start" {
+    for reopen in [false, true] { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        five_batches()?
+        let db = Db.open(DIR, 1000)?
+        // Deleted, but not without a trace, so it must not be confirmed.
+        provide { Stuck } { assert refuses(mut db, cut()) }
+        assert !db.broken && db.packs.gen == 1 && std.sys.Fs.exists("/db/data.pak")? && std.sys.Fs.exists("/db/dict.pak")?
+        provide { Stuck } { assert refuses(mut db, cut()) }
+        if reopen { db = Db.open(DIR, 1000)? } else { assert db.remove(cut())? == 0 }
+        assert !std.sys.Fs.exists("/db/data.pak")? && !std.sys.Fs.exists("/db/dict.pak")? && !std.sys.Fs.exists("/db/index.pak")?
+        assert spelled_rows(db)?.view_of() == want(3, 5).view_of()
+    } }
+}
+
+test "deleting keeps the keys of a log that holds nothing else" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = Db.open(DIR, 1000)?
+        db.append(rows(0, 9))?
+        db.seal()?
+        db.append_ids(empty_chunk(), [id(1)])?
+        let _ = db.start_seal()?
+        let back = Db.open(DIR, 1000)?
+        assert back.remove(Removal { users: Vec.new<u32>(), before: MAX_TS })? == 9
+        assert Db.open(DIR, 1000)?.seen(id(1))
+    }
+}
+
+test "deleting refuses damage, pending seals and odd requests" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        five_batches()?
+        let db = Db.open(DIR, 1000)?
+        assert db.remove(cut())? == 3 * STEP
+        assert db.remove(cut())? == 0
+        // Nothing to delete leaves the files alone.
+        assert db.packs.gen == 1 && std.sys.Fs.exists("/db/data.1.pak")? && !std.sys.Fs.exists("/db/data.pak")?
+        let good = std.sys.Fs.read("/db/data.1.pak")?
+        let bad = good.clone()
+        bad[10] = bad[10] ^ 4
+        std.sys.Fs.write("/db/data.1.pak", bad)?
+        let r: Option<u64> = try { .Some(db.remove(Removal.nothing())?) } catch { DbError { .. } => .None, std.sys.IoError { .. } => .None }
+        assert r is .None && !db.broken && db.packs.gen == 1 && !std.sys.Fs.exists("/db/data.2.pak")?
+        std.sys.Fs.write("/db/data.1.pak", good)?
+        // Any change to the manifest is noticed.
+        let m = std.sys.Fs.read("/db/MANIFEST")?
+        for i in 0..m.len() { let x = m.clone(); x[i] = x[i] ^ 1; std.sys.Fs.write("/db/MANIFEST", x)?; assert wont_open() }
+        std.sys.Fs.write("/db/MANIFEST", m)?
+        // Losing it must not look like an empty database.
+        std.sys.Fs.remove("/db/MANIFEST")?
+        assert wont_open() && std.sys.Fs.read("/db/data.1.pak")? == good
+        std.sys.Fs.write("/db/MANIFEST", m)?
+        put_batch(mut db, 6)?
+        let _ = db.start_seal()?
+        assert refuses(mut db, Removal.nothing())
+    }
+    let now: u64 = 1800000000000
+    assert Removal.parse("user=7,4294967295", now)?.users == [7u32, std.u32.MAX]
+    assert Removal.parse(" before=1970-01-03\n", now)?.before == 2 * DAY_MS
+    assert Removal.parse("older=10d", now)?.before == now - 10 * DAY_MS
+    for s in ["", "user=", "user=x", "user=4294967296", "user=-1", "user=1,", "user=1 before=2026-01-01", "before=", "before=0", "before=2026-02-30", "older=0d", "older=5", "older=99999d", "users=1", "*", "é", "user=é", "before=é", "older=é", "older=1é"] {
+        assert !(try Removal.parse(s, now)).is_ok()
+    }
+}

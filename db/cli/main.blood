@@ -160,8 +160,8 @@ priv fn analytics(dir: str, command: str) needs { std.os.Libc, std.tasks.Tasks, 
     let db = engine.Db.open(dir, std.u64.MAX)?
     db.seal()?
     let props = db.dict.names.len()
-    let index = engine.read_index(dir, db.packs.index_len, db.past, props)?
-    let data = if db.packs.data_len > 0 { std.os.mmap_ro("${dir}/data.pak")? } else { std.ReadMap.empty() }
+    let index = engine.read_index(dir, db.packs, db.past, props)?
+    let data = if db.packs.data_len > 0 { std.os.mmap_ro(engine.pak_path(dir, "data", db.packs.gen))? } else { std.ReadMap.empty() }
     defer { let _ = try std.ReadMap.close(move data) }
     std.os.write_raw_all(1, engine.run_analytics_with(engine.table_with_props(data.view_of(), index.view_of(), index.len() / engine.entry_len(props), data.view_of(), props), db.dict, command)?)?
 }
@@ -176,6 +176,15 @@ priv fn change(dir: str, verb: str, names: Vec<str>) needs { std.os.Libc, std.sy
     let o = "properties:"
     for s in db.dict.names { o.push(" ${s}") }
     std.os.write_raw_all(1, "${o}\n")?
+}
+
+/// Deletes the events that `what` describes, or only merges blocks, in a database that no server has open.
+priv fn delete(dir: str, what: engine.Removal) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, engine.DbError } {
+    if !std.sys.Fs.exists("${dir}/MANIFEST")? { fail engine.DbError { what: "${dir} is not a database" } }
+    let lock = engine.lock_dir(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let db = engine.Db.open(dir, std.u64.MAX)?
+    std.os.write_raw_all(1, "deleted ${db.remove(what)?}\n")?
 }
 
 /// Keys can be changed while a server has the database open.
@@ -204,7 +213,7 @@ priv fn bench(t: engine.Table, runs: u64, dir: str) needs { std.os.Libc, std.tas
     }
 }
 
-priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.Malformed, std.Overflow, std.sys.IoError, engine.DbError, engine.AnalyticsError } {
+priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.os.Errno, std.Malformed, std.Overflow, std.sys.IoError, engine.DbError, engine.AnalyticsError } {
     if a.len() >= 2 && a[0] == "create" {
         let lock = engine.lock_dir(a[1])?
         defer std.sys.Fs.close_quiet(move lock)
@@ -212,6 +221,8 @@ priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.s
         return
     }
     if a.len() >= 3 && a[0] == "add-property" || a.len() == 4 && a[0] == "rename-property" { change(a[1], a[0], a.slice(2, a.len()))?; return }
+    if a.len() == 3 && a[0] == "delete" { delete(a[1], engine.Removal.parse(a[2], (std.time.wall_ns() / 1000000).to_u64())?)?; return }
+    if a.len() == 2 && a[0] == "merge" { delete(a[1], engine.Removal.nothing())?; return }
     if a.len() == 4 && a[0] == "add-key" || a.len() == 3 && a[0] == "remove-key" || a.len() == 2 && a[0] == "keys" { keys(a)?; return }
     // Made-up users are numbered from 0, or with "spread" all over the u32 range. "mobile" adds properties.
     let n = a.len()
@@ -225,11 +236,11 @@ priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.s
     if a.len() == 2 && a[0] == "rowbinary" { rowbinary(std.num.parse_u64(a[1])?)?; return }
     if a.len() == 3 && a[0] == "pack" { pack(a[1], a[2], .None)?; return }
     if a.len() >= 4 && a[0] == "pack" { pack(a[1], a[2], .Some(a.slice(3, a.len())))?; return }
-    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE [PROPERTY...] | create DIR [PROPERTY...] | add-property DIR NAME... | rename-property DIR OLD NEW | add-key DIR NAME read|write|admin | remove-key DIR NAME | keys DIR | story DIR USERS DAYS [spread] [mobile] | story-rows USERS DAYS [spread] [mobile] | analytics DIR COMMAND\n")?; return }
+    if !(a.len() == 3 && a[0] == "analytics") && (a.len() != 4 || (a[0] != "bench" && a[0] != "sql")) { std.os.write_raw_all(2, "usage: engine gen DIR ROWS | rowbinary ROWS | bench DIR RUNS OUTDIR | ingest DIR BATCH TARGET_ROWS SEAL_ROWS | verify DIR | sql DIR RUNS FILE | pack DIR FILE [PROPERTY...] | create DIR [PROPERTY...] | add-property DIR NAME... | rename-property DIR OLD NEW | delete DIR user=N,N...|before=DATE|older=Nd | merge DIR | add-key DIR NAME read|write|admin | remove-key DIR NAME | keys DIR | story DIR USERS DAYS [spread] [mobile] | story-rows USERS DAYS [spread] [mobile] | analytics DIR COMMAND\n")?; return }
     if a[0] == "analytics" { analytics(a[1], a[2])?; return }
-    let data = std.os.mmap_ro("${a[1]}/data.pak")?
+    let (props, index, path) = engine.index_in(a[1])?
+    let data = std.os.mmap_ro(path)?
     defer { let _ = try std.ReadMap.close(move data) }
-    let (props, index) = engine.index_in(a[1])?
     let t = engine.table_with_props(data.view_of(), index.view_of(), index.len() / engine.entry_len(props), data.view_of(), props)
     if a[0] == "sql" { sql(t, a[3], std.num.parse_u64(a[2])?)?; return }
     bench(t, std.num.parse_u64(a[2])?, a[3])?

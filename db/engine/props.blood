@@ -23,7 +23,7 @@ pub fn Dict.new(names: Vec<str>) -> Dict {
     d
 }
 
-priv fn no_texts() -> Map<str, u32> {
+fn no_texts() -> Map<str, u32> {
     let m = Map.new<str, u32>()
     m.insert("", 0)
     m

@@ -26,7 +26,8 @@ pub fn Access.reread(mut a: Access) needs { std.sys.Fs } {
 /// The status to refuse a request with, if it must be. `web`: it may come from a web page.
 pub fn Access.refuse(mut a: Access, key: Option<str>, want: engine.Right, web: bool, now: u64) -> Option<u16> needs { std.sys.Fs } {
     if now >= a.due { a.due = now + REREAD_NS; Access.reread(mut a) }
-    if !a.closed { return if web { .Some(WEB) } else { .None } }
+    // Deleting always takes a key: a mistake by any program on the machine couldn't be undone.
+    if !a.closed { return if web { .Some(WEB) } else if want == engine.Right.Admin { .Some(403u16) } else { .None } }
     let right = engine.right_of(a.keys, key ?? return .Some(401u16)) ?? return .Some(401u16)
     if engine.Right.covers(right, want) { .None } else { .Some(403u16) }
 }

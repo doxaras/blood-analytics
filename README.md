@@ -19,7 +19,7 @@ measured on a Mac.
 It is a showcase for the language, not a product: Blood is pre-alpha. The server has [access keys](#access) but no encryption, and
 listens on 127.0.0.1 unless told otherwise.
 
-**Contents:** [Try it](#try-it) · [Speed](#speed) · [Architecture](#architecture) · [Analytics](#analytics) · [Access](#access) · [Dashboard](#dashboard) ·
+**Contents:** [Try it](#try-it) · [Speed](#speed) · [Architecture](#architecture) · [Analytics](#analytics) · [Access](#access) · [Deleting events](#deleting-events) · [Dashboard](#dashboard) ·
 [What it shows about Blood](#what-it-shows-about-blood) · [Tests](#tests) · [Limits](#limits) · [More](#more)
 
 ## Try it
@@ -152,12 +152,14 @@ ids.pak     | a 16-byte hash of each idempotency key; at least the last million 
 wal.N       | rows since the last seal, one checksummed record per flush
 ```
 
+After a deletion, the data, index and dict files have a number, as in `data.1.pak`; see [Deleting events](#deleting-events).
+
 After a crash, the log is replayed from the one `MANIFEST` names. Until that file is replaced, the old blocks and log are complete;
 afterwards the new ones are. The source code:
 
 | | |
 |---|---|
-| `db/engine` | storage (`pack`, `db`, `props`), analytics (`stream`, `analytics`, `command`) and SQL (`sql_*`) |
+| `db/engine` | storage (`pack`, `db`, `props`, `remove`), analytics (`stream`, `analytics`, `command`) and SQL (`sql_*`) |
 | `db/server`, `db/dash`, `db/cli` | the HTTP server, the dashboard, and the `engine` command |
 | `bench` | comparisons with ClickHouse, crash tests, random and hostile queries |
 
@@ -253,7 +255,7 @@ echo "Authorization: Bearer $KEY" > header.txt      # on the command line, other
 curl -H @header.txt --data 'report events by day' localhost:8123/analytics
 ```
 
-An `admin` key may do both. The server notices changes within about a second, without a restart. The database stores
+An `admin` key may do both, and is the only one that may [delete](#deleting-events). The server notices changes within about a second, without a restart. The database stores
 only the SHA-256 of each key, which is 32 random bytes. A request without a valid key is refused before its body is read. The
 dashboard takes its key from `ANALYTICS_KEY`.
 
@@ -267,6 +269,36 @@ A query may wait and run for 60 seconds together, or `--max-seconds N`. It is st
 
 What is missing: limits per key, so one reader can fill the queue for all others; and limits per address, so a stranger who can reach the
 port can use up its 1,024 connections. Let only the proxy reach it, and limit connections there.
+
+## Deleting events
+
+For requests to be forgotten, and for data that is too old to keep:
+
+```sh
+curl -H @admin.txt --data 'user=1234,5678' localhost:8123/delete         # all events of these users, up to 10,000 at once
+curl -H @admin.txt --data 'older=395d' localhost:8123/delete             # or before=2026-01-31
+curl -H @admin.txt --data '' localhost:8123/merge                        # deletes nothing, only merges blocks
+
+out/engine delete DIR user=1234                                          # the same while no server has it open
+out/engine merge DIR
+```
+
+The server wants an `admin` key for this, even if the database has no keys otherwise. It answers with the number of events
+deleted, once they are gone for good. **They can't be restored.**
+
+- **Nothing stays behind in the database's files:** not the rows, not the log they came in, nor property texts that only deleted events had.
+  Hashes of idempotency keys do stay, so that a late retry can't bring events back. Backups, and what the file system or the disk
+  keeps of removed files, are up to you.
+- **All or nothing:** the packed files are written anew without those rows, then `MANIFEST` switches to them in one step. After a
+  crash, either all of the events are there or none. Every block's checksum is checked first; if one is wrong, nothing is deleted.
+- **Meanwhile,** questions are answered from the old files, and inserts wait. Deleting one user from 17.8 million events
+  took 0.4 s on a Mac with an M4 Pro. Every deletion costs about the same, so put many users in one request.
+  It needs room on the disk for a second copy.
+- **Blocks get merged** on the way: all rows are put in order of time, so events that arrived late no longer make questions about a
+  few days read more blocks than needed.
+- Versions from before this feature can't open a database in which something was deleted or merged.
+
+An event that arrives after the request counts as new, also if it is from a deleted user.
 
 ## Dashboard
 
@@ -317,6 +349,8 @@ Every push is tested on Linux x86-64, Linux arm64 and macOS:
 - **The same answers as ClickHouse** for the fifteen questions above, 28 SQL queries and 1,000 random ones.
 - **Questions during inserts:** 24 clients ask while 8 insert rows with new texts. Counts must include all rows confirmed
   before the question and none sent after the answer. In the end, every analysis must match a fresh read of the files.
+- **Deleting** while 6 clients insert and delete users, 3 insert other rows and 10 ask: a user's rows must all be there or none, and none after the
+  confirmation. Then the server is killed in the middle of deletions, and no file may hold a deleted text.
 - **Access keys** over HTTP: every address with every kind of key, and keys made and removed while the server runs. Odd headers must not
   stop it, nor web pages use it. Queries are cancelled at up to 40 points each, and must not crash.
 - **20,000 SQL requests, most of them broken or hostile,** after which the server must still answer correctly.
@@ -329,7 +363,8 @@ were caught.
 
 - One process and one machine: no replication, clusters or joins.
 - Each database has one table of events. Properties can be added and renamed while no server has it open, but not removed.
-- Blocks are never merged, so events that arrive late make time filters skip less. Nothing can be deleted.
+- Blocks are only merged by a deletion or `merge`, so until then events that arrive late make time filters skip less. Old events don't expire by themselves: run `older=` from a timer.
+- Inserts wait while events are deleted.
 - No encryption: use an HTTPS proxy. No limits per key, and no record of who asked what.
 
 ## More

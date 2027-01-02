@@ -35,6 +35,8 @@ jobs:
           python3 -I bench/crash_change.py 15
       - name: Questions while others insert
         run: python3 -I bench/crowd.py 20
+      - name: Deleting while others insert and ask, and when killed
+        run: python3 -I bench/delete.py 15 15
       - name: Access keys and the time limit
         run: python3 -I bench/keys.py
       - name: Broken and hostile requests

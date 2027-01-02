@@ -132,7 +132,7 @@ priv fn number(s: str) -> u64 fails { AnalyticsError } {
 }
 
 /// `30s`, `5m`, `2h` or `7d`, in ms.
-priv fn duration(s: str) -> u64 fails { AnalyticsError } {
+fn duration(s: str) -> u64 fails { AnalyticsError } {
     let unit: u64 = if s.ends_with("s") { SECOND_MS } else if s.ends_with("m") { 60000 } else if s.ends_with("h") { HOUR_MS } else if s.ends_with("d") { DAY_MS } else { 0 }
     if unit == 0 { fail AnalyticsError { what: "a duration is like 30s, 5m, 2h or 7d, not ${s}" } }
     let digits: view str = s[0..s.len() - 1]
@@ -141,7 +141,7 @@ priv fn duration(s: str) -> u64 fails { AnalyticsError } {
     n * unit
 }
 
-priv fn date(s: str) -> u64 fails { AnalyticsError } {
+fn date(s: str) -> u64 fails { AnalyticsError } {
     if !s.contains("-") {
         let ms = number(s)?
         if ms > MAX_TS { fail AnalyticsError { what: "${s} is after 2100" } }

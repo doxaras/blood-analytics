@@ -5,10 +5,11 @@ namespace server
 // a disk flush. A sealer task packs logged rows into blocks while the committer carries on in the
 // next log. Queries touch neither: they snapshot `Live`, which only holds durable rows.
 
-/// The packed part of a snapshot. Appending to data.pak never changes the mapped bytes. A mapping
+/// The packed part of a snapshot. Appending to the data file never changes the mapped bytes. A mapping
 /// can't be shared between threads, so each running query borrows one of its own from `spare`, or
-/// makes one if there is none. They all show the same memory.
-pub struct Sealed { dir: str, data: bool, index: std.bytes.Bytes, spare: Vec<std.ReadMap> }
+/// makes one if there is none. They all show the same memory. `file` is the open data file, or empty
+/// if there is no data: a deletion may remove its name while queries still read it.
+pub struct Sealed { file: Vec<std.os.Fd>, index: std.bytes.Bytes, spare: Vec<std.ReadMap> }
 
 pub struct Live {
     sealed: std.sync.Shared<std.sync.Mutex<Sealed>>,
@@ -57,57 +58,54 @@ priv fn pack(rows: engine.Chunk) -> engine.Packed needs { std.tasks.Tasks } {
 
 @derive(Copy) pub struct Stats { rows: u64, batches: u64, flushes: u64, duplicates: u64 }
 
-pub enum Reply { Stored, Duplicate, TooManyTexts, Failed }
+pub enum Reply { Stored, Duplicate, TooManyTexts, Failed, Removed(u64), Refused(str) }
 
-pub struct Job { rows: engine.Batch, id: Option<engine.BatchId>, reply: std.sync.Sink<Reply> }
+/// Rows to store, or with `remove` events to delete.
+pub struct Job { rows: engine.Batch, id: Option<engine.BatchId>, remove: Option<engine.Removal>, reply: std.sync.Sink<Reply> }
 
-/// `index_len` says whether anything is sealed: blocks whose columns are all constant take no data.
-priv fn load_sealed(dir: str, data_len: u64, index_len: u64, past: engine.Past, props: u64) -> Sealed needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError } {
-    let index = if index_len == 0 { std.bytes.Bytes.new() } else { engine.read_index(dir, index_len, past, props)? }
-    let first = if data_len > 0 { map_data(dir)? } else { std.ReadMap.empty() }
-    let spare = Vec.new_linear<std.ReadMap>()
-    spare.push_linear(move first)
-    Sealed { dir: dir.clone(), data: data_len > 0, index, spare: move spare }
-}
-
-priv fn map_data(dir: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open("${dir}/data.pak", std.sys.OpenHow.Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.mmap_ro_fd(fd)?
+priv fn load_sealed(dir: str, p: engine.Packs, past: engine.Past, props: u64) -> Sealed needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError } {
+    // Blocks whose columns are all constant take no data, so there may be an index without any.
+    let index = engine.read_index(dir, p, past, props)?
+    if p.data_len == 0 { return Sealed { file: Vec.new_linear<std.os.Fd>(), index, spare: Vec.new_linear<std.ReadMap>() } }
+    let fd = std.sys.Fs.open(engine.pak_path(dir, "data", p.gen), std.sys.OpenHow.Read)?
+    let file = Vec.new_linear<std.os.Fd>()
+    file.push_linear(move fd)
+    Sealed { file: move file, index, spare: Vec.new_linear<std.ReadMap>() }
 }
 
 priv fn close_map(move m: std.ReadMap) { let _ = try std.ReadMap.close(move m) }
 
 /// A mapping for one query, to be given back with `return_map`.
 priv fn borrow_map(s: std.sync.Shared<std.sync.Mutex<Sealed>>) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
-    let (found, dir) = std.sync.Shared.with_mutex(s, |mut x: Sealed| -> (Option<std.ReadMap>, str) {
-        if !x.data { return (.Some(std.ReadMap.empty()), "") }
-        (match (try x.spare.pop_linear()) { .Ok(m) => .Some(move m), .Err(_) => .None }, x.dir.clone())
+    let r = std.sync.Shared.with_mutex(s, |mut x: Sealed| -> Result<std.ReadMap, std.sys.IoError> {
+        if x.file.len_linear() == 0 { return .Ok(std.ReadMap.empty()) }
+        match (try x.spare.pop_linear()) { .Ok(m) => .Ok(move m), .Err(_) => try std.sys.Fs.mmap_ro_fd(x.file[0]) }
     })
-    match move found { .Some(m) => move m, .None => map_data(dir)? }
+    match move r { .Ok(m) => move m, .Err(e) => fail e }
 }
 
 priv fn return_map(s: std.sync.Shared<std.sync.Mutex<Sealed>>, move m: std.ReadMap) {
     // Without data there are only empty ones, which `borrow_map` makes each time.
-    std.sync.Shared.with_mutex(s, |mut x: Sealed| { if x.data { x.spare.push_linear(move m) } else { close_map(move m) } })
+    std.sync.Shared.with_mutex(s, |mut x: Sealed| { if x.file.len_linear() > 0 { x.spare.push_linear(move m) } else { close_map(move m) } })
 }
 
-priv fn close_sealed(move s: std.sync.Shared<std.sync.Mutex<Sealed>>) {
+priv fn close_sealed(move s: std.sync.Shared<std.sync.Mutex<Sealed>>) needs { std.sys.Fs } {
     std.sync.Shared.release_mutex_with(move s, |move x: Sealed| {
-        let Sealed { dir: _, data: _, index: _, spare } = move x
+        let Sealed { file, index: _, spare } = move x
+        Vec.drain_with<std.os.Fd>(move file) { move fd => std.sys.Fs.close_quiet(move fd) }
         Vec.drain_with<std.ReadMap>(move spare) { move m => close_map(move m) }
     })
 }
 
 pub fn Live.of(db: engine.Db) -> Live needs { std.sys.Fs } fails { std.sys.IoError, engine.DbError } {
     Live {
-        sealed: std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs.data_len, db.packs.index_len, db.past, db.dict.names.len())?), segs: [Segment.of(db.epoch, db.mem)], props: db.dict.names.len(),
+        sealed: std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs, db.past, db.dict.names.len())?), segs: [Segment.of(db.epoch, db.mem)], props: db.dict.names.len(),
         dict: std.sync.Shared.new_mutex<engine.Dict>(db.dict.clone()), fresh: std.bytes.Bytes.new(),
         stats: Stats { rows: db.rows(), batches: 0, flushes: 0, duplicates: 0 }, words: std.sync.Shared.new_atomic<u64>(0),
     }
 }
 
-pub fn Live.close(move l: Live) {
+pub fn Live.close(move l: Live) needs { std.sys.Fs } {
     let Live { sealed, segs: _, props: _, dict, fresh: _, stats: _, words } = move l
     std.sync.Shared.release_atomic(move words)
     std.sync.Shared.release_mutex(move dict)
@@ -142,7 +140,7 @@ priv fn seal(dir: str, s: engine.Seal, live: std.sync.Shared<std.sync.Mutex<Live
     engine.shift_offsets(mut p.index, s.at.data_len, s.names.len())
     let files = engine.write_packs(dir, s, p)?
     engine.publish(dir, s, files)?
-    let new = std.sync.Shared.new_mutex(load_sealed(dir, files.data_len, files.index_len, s.past, s.names.len())?)
+    let new = std.sync.Shared.new_mutex(load_sealed(dir, files, s.past, s.names.len())?)
     // Swap in the new blocks and drop the segment they replace in one step, so that no query sees
     // the rows twice or not at all.
     let old = std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Mutex<Sealed>> {
@@ -156,7 +154,7 @@ priv fn seal(dir: str, s: engine.Seal, live: std.sync.Shared<std.sync.Mutex<Live
 /// Serves `jobs` until it is closed. After a failed write nothing more is accepted, because what
 /// reached the disk is unknown until the database is reopened: `on_failure` should stop the server.
 pub fn commit_loop(move db: engine.Db, jobs: std.sync.Channel<Job>, todo: std.sync.Channel<engine.Seal>, done: std.sync.Channel<Option<engine.Packs>>, live: std.sync.Shared<std.sync.Mutex<Live>>, on_failure: || -> ())
-    needs { std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 {
     defer todo.close()
     let failed = false
@@ -167,12 +165,16 @@ pub fn commit_loop(move db: engine.Db, jobs: std.sync.Channel<Job>, todo: std.sy
         let ids = Vec.new<engine.BatchId>()
         let here = Set.new<engine.BatchId>()
         let rows = engine.empty_chunk()
+        let removal: Option<engine.Removal> = .None
+        let remover = Vec.new_linear<std.sync.Sink<Reply>>()
         let next: Option<Job> = .Some(move first)
         loop {
             match move next {
                 .None => break,
                 .Some(job) => {
-                    let Job { rows: r, id, reply } = move job
+                    let Job { rows: r, id, remove, reply } = move job
+                    // What came before it is stored first, and deleted too if it matches.
+                    if remove is .Some(_) { removal = remove; remover.push_linear(move reply); break }
                     let repeat = if id is .Some(x) { db.seen(x) || here.contains(x) } else { false }
                     if repeat { repeats.push_linear(move reply) } else if db.take(r) is .Some(c) {
                         if id is .Some(x) { ids.push(x); let _ = here.insert(x) }
@@ -201,11 +203,53 @@ pub fn commit_loop(move db: engine.Db, jobs: std.sync.Channel<Job>, todo: std.sy
         // The rows are durable, so answer before anything else.
         answer_all(move fresh, if failed { Reply.Failed } else { Reply.Stored })
         answer_all(move repeats, if failed { Reply.Failed } else { Reply.Duplicate })
+        if removal is .Some(what) {
+            let answer = Reply.Failed
+            if !failed && db.sealing > 0 {
+                let r: Option<Option<engine.Packs>> = try done.recv()
+                match r { .Some(.Some(files)) => db.finish_seal(files), _ => { failed = true; on_failure() } }
+            }
+            if !failed {
+                try { answer = remove(mut db, what, live)? } catch {
+                    std.sys.IoError { kind, .. } => { failed = true; std.sys.Stdio.eprintln("server: ${kind} while deleting") },
+                    engine.DbError { what } => { failed = true; std.sys.Stdio.eprintln("server: ${what}") },
+                }
+                if failed { on_failure() }
+            }
+            answer_all(move remover, answer)
+        } else { answer_all(move remover, Reply.Failed) }
         if !failed && db.sealing == 0 && db.mem.kind.len() >= SEAL_ROWS {
             std.sync.Shared.with_mutex(live, |mut l: Live| { l.segs.push(Segment.of(db.epoch + 1, engine.empty_chunk())) })
             try { let _ = todo.send(db.start_seal()?) } catch { engine.DbError { .. } => { failed = true } }
         }
     }
+}
+
+/// Deletes events while queries go on over the old files. They see either all of them or none. Fails if
+/// the server can't go on.
+priv fn remove(mut db: engine.Db, what: engine.Removal, live: std.sync.Shared<std.sync.Mutex<Live>>) -> Reply
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, engine.DbError }
+{
+    let out = try { Reply.Removed(db.remove(what)?) } catch {
+        std.sys.IoError { kind, .. } => if db.broken { fail engine.DbError { what: "${kind} while deleting" } } else { Reply.Refused("${kind} while deleting; try again") },
+        engine.DbError { what } => if db.broken { fail engine.DbError { what } } else { Reply.Refused(what) },
+    }
+    // Even if nothing was deleted, the log may have been packed.
+    let new = std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs, db.past, db.dict.names.len())?)
+    let dict = std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Mutex<engine.Dict>> { l.dict.share() })
+    defer std.sync.Shared.release_mutex(move dict)
+    // Texts may have new numbers, so rows and dictionary change in one step.
+    let old = std.sync.Shared.with_mutex(dict, |mut d: engine.Dict| -> std.sync.Shared<std.sync.Mutex<Sealed>> {
+        d = db.dict.clone()
+        std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Mutex<Sealed>> {
+            l.fresh = std.bytes.Bytes.new()
+            l.segs = [Segment.of(db.epoch, db.mem)]
+            l.stats = Stats { rows: db.rows(), batches: l.stats.batches, flushes: l.stats.flushes, duplicates: l.stats.duplicates }
+            std.mem.replace(mut l.sealed, move new)
+        })
+    })
+    close_sealed(move old)
+    out
 }
 
 priv fn answer_all(move to: Vec<std.sync.Sink<Reply>>, r: Reply) {
@@ -285,7 +329,7 @@ pub fn query(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> 
 }
 
 /// About how many rows `query` would look at with the same arguments; 0 if it would be refused.
-pub fn rows_for(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> u64 {
+pub fn rows_for(live: std.sync.Shared<std.sync.Mutex<Live>>, q: u64, text: str) -> u64 needs { std.sys.Fs } {
     let (snap, read) = look(live, q, text, false)
     let Snapshot { sealed, segs, props, raw } = move snap
     defer close_sealed(move sealed)

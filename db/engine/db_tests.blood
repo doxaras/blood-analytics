@@ -690,7 +690,7 @@ test "analytics read blocks from before a property as not having it" {
         let m = Db.take(mut db, mobile(c)) ?? fail DbError { what: "too many texts" }
         db.append(m)?
         db.seal()?
-        let (props, index) = index_in(DIR)?
+        let (props, index, _) = index_in(DIR)?
         let data = std.sys.Fs.read("/db/data.pak")?
         let t = table_with_props(data, index, index.len() / entry_len(props), data, props)
         for b in 0..blocks(t) { assert block_ok(t, b) }

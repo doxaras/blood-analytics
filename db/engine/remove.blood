@@ -1,0 +1,280 @@
+namespace engine
+
+// Deleting events. Blocks can't be changed in place, so all packed files are written anew without the
+// rows in question, and MANIFEST switches to them in one step. Nothing of a deleted event stays in the
+// database's files: not its row, not the log it came in, nor a text that only deleted events had.
+// Hashes of idempotency keys stay, so that a late retry can't bring events back.
+//
+// On the way all rows are put in order of time, so blocks that overlapped because events arrived late
+// no longer do, and short blocks become full ones.
+
+/// Events to delete: those of `users`, and those from before `before`. With neither, blocks only get
+/// merged.
+pub struct Removal { users: Vec<u32>, before: u64 }
+
+pub fn Removal.nothing() -> Removal { Removal { users: Vec.new<u32>(), before: 0 } }
+
+/// Most users to delete at once.
+const MAX_REMOVED_USERS: u64 = 10000
+
+/// Reads `user=7,12`, `before=2026-01-31` or `older=395d`, which counts back from `now`. Just one of
+/// them, so that nobody has to wonder whether two mean both or either.
+pub fn Removal.parse(text: str, now: u64) -> Removal fails { DbError } {
+    let out = Removal.nothing()
+    let s = text.trim()
+    if s.starts_with("user=") {
+        let rest: view str = s["user=".len()..]
+        let list = rest.to_owned()
+        for w in list.split(",") {
+            let n: Option<u64> = try std.num.parse_u64(w)
+            let u = n ?? fail DbError { what: "a user is a number, not '${w}'" }
+            if u > std.u32.MAX.to_u64() { fail DbError { what: "no user has the number ${u}" } }
+            out.users.push(u.to_u32())
+        }
+        if out.users.len() > MAX_REMOVED_USERS { fail DbError { what: "at most ${MAX_REMOVED_USERS} users at once" } }
+        return out
+    }
+    try {
+        if s.starts_with("before=") { out.before = date(s["before=".len()..])? }
+        else if s.starts_with("older=") {
+            let back = duration(s["older=".len()..])?
+            out.before = if back > now { 0u64 } else { now - back }
+            if back == 0 { fail AnalyticsError { what: "older=0 would delete everything; use before=" } }
+        } else { fail AnalyticsError { what: "say what to delete: user=7,12 or before=2026-01-31 or older=395d" } }
+    } catch { AnalyticsError { what } => fail DbError { what } }
+    if out.before == 0 { fail DbError { what: "nothing is that old" } }
+    out
+}
+
+/// Blocks decoded at a time, rows that may wait for later blocks before they are written anyway, and
+/// rows per new block. Blocks overlap if too many wait, but memory stays bounded however late events
+/// arrived.
+@derive(Copy) struct Pace { blocks: u64, waiting: u64, full: u64 }
+const PACE: Pace = Pace { blocks: 64, waiting: 16000000, full: BLOCK }
+
+/// What one worker found: rows, rows to delete, whether all blocks were intact, and which texts of each
+/// property the other rows use.
+priv struct Found { rows: u64, gone: u64, ok: bool, used: Vec<Vec<bool>> }
+
+priv fn goes(ts: u64, user: u32, before: u64, users: UserSet) -> bool { ts < before || has_user(users, user) }
+
+/// A list of blocks is shared out with its own counter: a query's would end early if it were cancelled.
+priv fn next_of(n: std.sync.Atomic<u64>) -> u64 { n.fetch_add(1, std.sync.Ordering.Relaxed) }
+
+priv fn survey(t: Table, before: u64, users: UserSet, sizes: Vec<u64>) -> Found needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0)
+    let parts = std.tasks.par_map(workers(), { _w =>
+        let f = Found { rows: 0, gone: 0, ok: true, used: Vec.new<Vec<bool>>() }
+        for n in sizes { f.used.push(Vec.filled<bool>(n, false)) }
+        let ids = Vec.filled<u32>(CHUNK, 0)
+        let stay = Vec.filled<bool>(BLOCK, false)
+        let b = next_of(next)
+        while b < blocks(t) {
+            // New checksums must not hide old damage.
+            if !block_ok(t, b) { f.ok = false; break }
+            let n = block_rows(t, b)
+            let ts = block_ts(t, b)
+            f.rows = f.rows + n
+            for c in 0..1 + sizes.len() { let k: u64 = 0; while k * CHUNK < n {
+                let at = k * CHUNK
+                chunk32(t, b, if c == 0 { USER } else { PROP + c - 1 }, k, mut ids)
+                for i in 0..std.num.min(CHUNK, n - at) {
+                    if c == 0 {
+                        stay[at + i] = !goes(ts[at + i], ids[i], before, users)
+                        if !stay[at + i] { f.gone = f.gone + 1 }
+                    } else if stay[at + i] {
+                        let id = ids[i].to_u64()
+                        if id < sizes[c - 1] { f.used[c - 1][id] = true } else { f.ok = false }
+                    }
+                }
+                k = k + 1
+            } }
+            b = next_of(next)
+        }
+        f
+    })
+    let all = Found { rows: 0, gone: 0, ok: true, used: Vec.new<Vec<bool>>() }
+    for n in sizes { all.used.push(Vec.filled<bool>(n, false)) }
+    for f in parts {
+        all.rows = all.rows + f.rows
+        all.gone = all.gone + f.gone
+        all.ok = all.ok && f.ok
+        for p in 0..sizes.len() { for i in 0..sizes[p] { if f.used[p][i] { all.used[p][i] = true } } }
+    }
+    all
+}
+
+/// The rows of block `b` that stay, with their texts numbered as `to` says.
+priv fn staying(t: Table, b: u64, before: u64, users: UserSet, to: Vec<Vec<u32>>) -> Chunk {
+    let n = block_rows(t, b)
+    let ts = block_ts(t, b)
+    let out = with_props(empty_chunk(), to.len())
+    let a = Vec.filled<u32>(CHUNK, 0)
+    let k8 = Vec.filled<u8>(CHUNK, 0)
+    let keep = Vec.with_capacity<u64>(CHUNK)
+    let k: u64 = 0
+    while k * CHUNK < n {
+        let at = k * CHUNK
+        keep.clear()
+        chunk32(t, b, USER, k, mut a)
+        for i in 0..std.num.min(CHUNK, n - at) { if !goes(ts[at + i], a[i], before, users) { keep.push(i) } }
+        for i in keep { out.ts.push_u64_le(ts[at + i]); out.user.push_u32_le(a[i]) }
+        chunk32(t, b, DUR, k, mut a); for i in keep { out.dur.push_u32_le(a[i]) }
+        chunk32(t, b, PRICE, k, mut a); for i in keep { out.price.push_u32_le(a[i]) }
+        chunk8(t, b, KIND, k, mut k8); for i in keep { out.kind.push_byte(k8[i]) }
+        chunk8(t, b, COUNTRY, k, mut k8); for i in keep { out.country.push_byte(k8[i]) }
+        for p in 0..to.len() { chunk32(t, b, PROP + p, k, mut a); for i in keep { out.props[p].push_u32_le(to[p][a[i].to_u64()]) } }
+        k = k + 1
+    }
+    out
+}
+
+/// Deletes events and returns how many. Once it returns, they are gone from every file; if it fails or
+/// the process dies, either all of them are gone or none. There must be room on the disk for a second copy
+/// of the packed files. The caller must take `db.dict` and the rows anew: texts get other numbers.
+///
+/// A failure leaves the database usable unless `broken` is set.
+pub fn Db.remove(mut db: Db, what: Removal) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } { remove_at(mut db, what, PACE)? }
+
+fn remove_at(mut db: Db, what: Removal, pace: Pace) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } {
+    if db.broken { fail DbError { what: "an earlier write failed; reopen the database" } }
+    if db.sealing > 0 { fail DbError { what: "a seal is running" } }
+    if db.unlogged.len() > 0 { fail DbError { what: "there are texts without their rows" } }
+    // The logs hold rows and texts too, so they are packed first, and go.
+    if db.mem.kind.len() > 0 || db.new_ids.len() > 0 || db.new_texts.len() > 0 || db.wal_len > 0 { seal_all(mut db)? }
+    // Files that an earlier deletion failed to remove still hold what it deleted.
+    remove_paks(db.dir, db.packs.gen)?
+    sync_dir(db.dir)?
+    if db.packs.index_len == 0 { return 0 }
+    let props = db.dict.names.len()
+    let index = read_index(db.dir, db.packs, db.past, props)?
+    let data = map_pak(db.dir, db.packs)?
+    defer { let _ = try std.ReadMap.close(move data) }
+    if data.view_of().len() < db.packs.data_len { fail DbError { what: "data.pak is too short" } }
+    let t = table_with_props(data.view_of(), index, index.len() / entry_len(props), data.view_of(), props)
+    // Nobody has a number above the largest, and a bitmap has no room for them.
+    let bound = user_bound(t)
+    let some = Vec.new<u32>()
+    for u in what.users { if u.to_u64() < bound { some.push(u) } }
+    let users = user_set(t, [some], false)
+    let sizes = Vec.new<u64>()
+    for m in db.dict.texts { sizes.push(m.len()) }
+    let found = survey(t, what.before, users, sizes)
+    if !found.ok { fail DbError { what: "a block is damaged, so nothing was deleted" } }
+    if found.rows != db.sealed { fail DbError { what: "only ${found.rows} of ${db.sealed} rows could be read, so nothing was deleted" } }
+    let only_merge = what.users.len() == 0 && what.before == 0
+    if found.gone == 0 && !only_merge { return 0 }
+
+    // Texts that are still used keep their order, but close the gaps.
+    let dict = Dict.new(db.dict.names)
+    let texts = std.bytes.Bytes.new()
+    let to = Vec.new<Vec<u32>>()
+    for p in 0..props {
+        let ids = Vec.filled<u32>(sizes[p], 0)
+        let i: u64 = 0
+        for s in db.dict.texts[p].keys_view() {
+            if i > 0 && found.used[p][i] {
+                ids[i] = dict.texts[p].len().to_u32()
+                dict.texts[p].insert(s.clone(), ids[i])
+                push_text(mut texts, p, s)
+            }
+            i = i + 1
+        }
+        to.push(ids)
+    }
+    let gen = db.packs.gen + 1
+    let files = write_anew(db.dir, gen, t, what.before, users, to, texts, found.rows - found.gone, pace) catch {
+        // Only new files were written, and nothing refers to them. Make room again.
+        std.sys.IoError { kind, path } => { tidy(db.dir, db.packs.gen); fail std.sys.IoError { kind, path } },
+        DbError { what } => { tidy(db.dir, db.packs.gen); fail DbError { what } },
+    }
+    files.ids_len = db.packs.ids_len
+    files.ids_crc = db.packs.ids_crc
+    let past = Past { first: db.past.first, eras: Vec.new<Era>() }
+    db.broken = true
+    write_manifest(db.dir, db.epoch, files, db.dict.names, past)?
+    db.broken = false
+    db.packs = files
+    db.past = past
+    db.dict = dict
+    db.sealed = found.rows - found.gone
+    remove_paks(db.dir, gen)?
+    sync_dir(db.dir)?
+    found.gone
+}
+
+priv fn seal_all(mut db: Db) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+    try { seal_log(mut db)? } catch {
+        std.sys.IoError { kind, path } => { db.broken = true; fail std.sys.IoError { kind, path } },
+        DbError { what } => { db.broken = true; fail DbError { what } },
+    }
+}
+
+priv fn tidy(dir: str, keep: u64) needs { std.sys.Fs } {
+    try { sync_dir(dir)?; remove_paks(dir, keep)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn map_pak(dir: str, p: Packs) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.data_len == 0 { return std.ReadMap.empty() }
+    let fd = std.sys.Fs.open(pak_path(dir, "data", p.gen), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.mmap_ro_fd(fd)?
+}
+
+/// Writes and syncs the three files numbered `gen`, which must come to `rows` rows.
+priv fn write_anew(dir: str, gen: u64, t: Table, before: u64, users: UserSet, to: Vec<Vec<u32>>, texts: std.bytes.Bytes, rows: u64, pace: Pace) -> Packs
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError }
+{
+    let props = to.len()
+    let order = Vec.new<(u64, u64)>()
+    for b in 0..blocks(t) { order.push((zone(t, b, 0), b)) }
+    order.sort()
+    let fd = std.sys.Fs.open(pak_path(dir, "data", gen), std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let index = std.bytes.Bytes.new()
+    let data_len: u64 = 0
+    let written: u64 = 0
+    let waiting = with_props(empty_chunk(), props)
+    let i: u64 = 0
+    while i < order.len() {
+        let end = std.num.min(i + pace.blocks, order.len())
+        let some = Vec.new<u64>()
+        for j in i..end { some.push(order[j].1) }
+        for c in std.tasks.par_map(some, { b => staying(t, b, before, users, to) }) { add_rows(mut waiting, c) }
+        i = end
+        let all = sort_rows(waiting)
+        let n = all.kind.len()
+        // Rows up to where the next block starts are complete. They are written as full blocks.
+        let ready = n
+        if i < order.len() {
+            if n <= pace.waiting { ready = rows_before(all.ts, order[i].0) }
+            ready = ready - ready % pace.full
+        }
+        let starts = Vec.new<u64>()
+        let at: u64 = 0
+        while at < ready { starts.push(at); at = at + pace.full }
+        for p in std.tasks.par_map(starts, { s => encode(slice_rows(all, s, std.num.min(s + pace.full, ready)), 0) }) {
+            let x = p.index.clone()
+            shift_offsets(mut x, data_len, props)
+            index.push_bytes(x)
+            std.sys.Fs.write_all(fd, p.data)?
+            data_len = data_len + p.data.len()
+        }
+        written = written + ready
+        waiting = slice_rows(all, ready, n)
+    }
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    if written != rows || waiting.kind.len() > 0 { fail DbError { what: "${written} rows instead of ${rows} were written, so nothing was deleted" } }
+    put(pak_path(dir, "index", gen), std.sys.OpenHow.Truncate, index)?
+    if texts.len() > 0 { put(pak_path(dir, "dict", gen), std.sys.OpenHow.Truncate, texts)? }
+    sync_dir(dir)?
+    Packs { data_len, index_len: index.len(), index_crc: std.hash.crc32c(index), ids_len: 0, ids_crc: 0, dict_len: texts.len(), dict_crc: std.hash.crc32c(texts), gen }
+}
+
+/// How many of the sorted timestamps are below `limit`.
+priv fn rows_before(ts: std.bytes.Bytes, limit: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = ts.len() / 8
+    while lo < hi { let mid = (lo + hi) / 2; if u64_at(ts, mid) < limit { lo = mid + 1 } else { hi = mid } }
+    lo
+}
