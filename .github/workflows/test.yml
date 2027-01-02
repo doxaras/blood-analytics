@@ -37,6 +37,8 @@ jobs:
         run: python3 -I bench/crowd.py 20
       - name: Deleting while others insert and ask, and when killed
         run: python3 -I bench/delete.py 15 15
+      - name: Backups of a server at work, and killed halfway
+        run: python3 -I bench/backup.py 15 15
       - name: Access keys and the time limit
         run: python3 -I bench/keys.py
       - name: Broken and hostile requests

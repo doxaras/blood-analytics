@@ -19,7 +19,7 @@ measured on a Mac.
 It is a showcase for the language, not a product: Blood is pre-alpha. The server has [access keys](#access) but no encryption, and
 listens on 127.0.0.1 unless told otherwise.
 
-**Contents:** [Try it](#try-it) · [Speed](#speed) · [Architecture](#architecture) · [Analytics](#analytics) · [Access](#access) · [Deleting events](#deleting-events) · [Dashboard](#dashboard) ·
+**Contents:** [Try it](#try-it) · [Speed](#speed) · [Architecture](#architecture) · [Analytics](#analytics) · [Access](#access) · [Deleting events](#deleting-events) · [Backups](#backups) · [Dashboard](#dashboard) ·
 [What it shows about Blood](#what-it-shows-about-blood) · [Tests](#tests) · [Limits](#limits) · [More](#more)
 
 ## Try it
@@ -303,6 +303,24 @@ deleted, once they are gone for good. **They can't be restored.**
 
 An event that arrives after the request counts as new, also if it is from a deleted user.
 
+## Backups
+
+```sh
+out/engine backup DIR COPY        # also while a server uses DIR; COPY must be empty or not exist
+```
+
+The copy is a database like any other, as the original was at one moment: with every event confirmed before the command began, and with
+each deletion there completely or not at all. **To restore,** stop the server and serve the copy, or `backup` it to where the original was.
+
+- **The server isn't paused.** Files only grow, and `MANIFEST` says how much of them counts. If it changed while the files were being
+  opened, the backup starts over.
+- **Everything is checked:** each block's checksum, the other files, and that the copy opens. If anything is damaged, there is no backup.
+- **`MANIFEST` is written last,** so a copy that was cut short doesn't open. Delete it and start again.
+- The access keys' hashes are copied too, so the copy needs the same keys. It isn't encrypted.
+- **Older copies still have what was deleted since.** Delete it again after restoring, and don't keep copies for longer than you may.
+- Each backup is a full copy, made on the same machine. Move it to another one, since a broken disk takes both. Scheduling and
+  removing old ones is up to you.
+
 ## Dashboard
 
 `bash bench/live.sh [ROWS_PER_SECOND]` starts a server, streams made-up events into it and opens the dashboard. `q` stops all
@@ -354,6 +372,8 @@ Every push is tested on Linux x86-64, Linux arm64 and macOS:
   before the question and none sent after the answer. In the end, every analysis must match a fresh read of the files.
 - **Deleting** while 6 clients insert and delete users, 3 insert other rows and 10 ask: a user's rows must all be there or none, and none after the
   confirmation. Then the server is killed in the middle of deletions, and no file may hold a deleted text.
+- **Backups** of a server while 9 clients insert, delete users and merge: each copy is checked against what was confirmed before and sent until
+  then. Then backups are killed halfway, and what they leave must not open.
 - **Access keys** over HTTP: every address with every kind of key, and keys made and removed while the server runs. Odd headers must not
   stop it, nor web pages use it. Queries are cancelled at up to 40 points each, and must not crash.
 - **20,000 SQL requests, most of them broken or hostile,** after which the server must still answer correctly.
@@ -368,6 +388,7 @@ were caught.
 - Each database has one table of events. Properties can be added and renamed while no server has it open, but not removed.
 - Blocks are only merged by a deletion or `merge`, so until then events that arrive late make time filters skip less. Old events don't expire by themselves: run `older=` from a timer.
 - Inserts wait while events are deleted.
+- Backups are full copies, not incremental.
 - No encryption: use an HTTPS proxy. No limits per key, and no record of who asked what.
 
 ## More
@@ -377,7 +398,7 @@ were caught.
 - [Blood friction log: what was awkward, including a compiler bug](docs/friction-log.md)
 
 The screenshots are drawn from the dashboard's captured screen by `docs/screenshot.py`, the charts by `docs/charts.py` from the
-benchmark output in `docs/results`, the diagrams by `docs/diagrams.py`.
+benchmark output in `docs/results`, the diagrams by `docs/diagrams.py`, and the picture for links by `docs/share.py`.
 
 ## License
 

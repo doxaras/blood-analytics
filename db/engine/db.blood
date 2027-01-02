@@ -213,7 +213,7 @@ fn write_manifest(dir: str, epoch: u64, p: Packs, names: [str], past: Past) need
 }
 
 /// Reads what `write_manifest` wrote: the epoch, the files, and the properties' names and past.
-priv fn parse_manifest(m: [u8]) -> Option<(u64, Packs, Vec<str>, Past)> {
+fn parse_manifest(m: [u8]) -> Option<(u64, Packs, Vec<str>, Past)> {
     if m.len() < MANIFEST_LEN || m.len() % 8 != 0 { return .None }
     if std.hash.crc32c(m[0..m.len() - 8]).to_u64() != std.bytes.load_u64_le(m, m.len() - 8) { return .None }
     let p = Packs {
@@ -263,7 +263,7 @@ priv fn parse_manifest(m: [u8]) -> Option<(u64, Packs, Vec<str>, Past)> {
 }
 
 /// Why a manifest couldn't be read: an intact one of a newer format isn't damaged.
-priv fn manifest_error(m: [u8]) -> DbError {
+fn manifest_error(m: [u8]) -> DbError {
     let whole = m.len() >= 16 && m.len() % 8 == 0 && std.hash.crc32c(m[0..m.len() - 8]).to_u64() == std.bytes.load_u64_le(m, m.len() - 8)
     let magic = if whole { std.bytes.load_u64_le(m, 0) } else { 0u64 }
     let known = magic == MANIFEST_MAGIC || magic == MANIFEST_PROPS || magic == MANIFEST_PAST || magic == MANIFEST_GEN
@@ -610,7 +610,7 @@ pub fn Db.finish_seal(mut db: Db, files: Packs) {
     db.sealing = 0
 }
 
-priv fn log_number(name: str) -> Option<u64> { if name.starts_with("wal.") { try std.num.parse_u64(name[4..]) } else { .None } }
+fn log_number(name: str) -> Option<u64> { if name.starts_with("wal.") { try std.num.parse_u64(name[4..]) } else { .None } }
 
 priv fn remove_logs(dir: str, before: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     for e in std.sys.Fs.list(dir)? { if log_number(e.name) is .Some(n) { if n < before { std.sys.Fs.remove("${dir}/${e.name}")? } } }

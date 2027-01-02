@@ -1,0 +1,156 @@
+namespace engine
+
+// Backups of a database that changes at any moment while it is being copied.
+
+const COPY: str = "/copy"
+
+/// What happens to the original meanwhile.
+@derive(Copy, std.Eq) enum Event { Row, Seal, HalfSeal, FullSeal, Delete, Rename }
+
+priv fn happen(mut db: Db, e: Event) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } {
+    match e {
+        Event.Row => put_batch(mut db, 6)?,
+        Event.Seal => db.seal()?,
+        // As the server does: rows go on into the next log.
+        Event.HalfSeal => { let _ = db.start_seal()?; put_batch(mut db, 6)? }
+        Event.FullSeal => { put_batch(mut db, 6)?; db.seal()?; put_batch(mut db, 7)? }
+        Event.Delete => { let _ = db.remove(cut())? }
+        Event.Rename => Db.rename_prop(mut db, "version", "release")?,
+    }
+}
+
+priv struct Meddler { db: Db, event: Event, at: u64, calls: u64, every: bool }
+
+/// Lets the event happen before the `at`th time that the original is read, or before `every` later one.
+priv layer Meddling(st: std.sync.Shared<std.sync.Mutex<Meddler>>): std.sys.Fs needs { std.sys.Fs, std.tasks.Tasks } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { meddle(st, path); std.sys.Fs.read(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { meddle(st, path); std.sys.Fs.open(path, how)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { meddle(st, dir); std.sys.Fs.list(dir)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { meddle(st, DIR); std.sys.Fs.mmap_ro_fd(fd)? }
+    ..
+}
+
+priv fn meddle(st: std.sync.Shared<std.sync.Mutex<Meddler>>, path: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    if !path.starts_with(DIR) { return }
+    std.sync.Shared.with_mutex<Meddler, ()>(st, |mut m: Meddler| {
+        m.calls = m.calls + 1
+        if m.calls == m.at || m.every && m.calls > m.at {
+            let done: Option<()> = try happen(mut m.db, m.event)
+            assert done is .Some(_)
+        }
+    })
+}
+
+test "a backup is the database of one moment, whatever happens to the original meanwhile" {
+    let retried: u64 = 0
+    provide { std.tasks.PoolTasks } { for e in [Event.Row, Event.Seal, Event.HalfSeal, Event.FullSeal, Event.Delete, Event.Rename] {
+        for at in 1..60u64 { provide { std.sys.MemFs } {
+            five_batches()?
+            let db = Db.open(DIR, 1000)?
+            db.seal()?
+            put_batch(mut db, 5)?
+            let before = spelled_rows(db)?
+            let st = std.sync.Shared.new_mutex<Meddler>(Meddler { db: db.clone(), event: e, at, calls: 0, every: false })
+            defer std.sync.Shared.release_mutex(move st)
+            let n = provide { Meddling(st) } { backup(DIR, COPY)? }
+            let (calls, now) = std.sync.Shared.with_mutex(st, |mut m: Meddler| -> (u64, Db) { (m.calls, m.db.clone()) })
+            let copy = Db.open(COPY, 1000)?
+            let got = spelled_rows(copy)?
+            // The state before or after; `FullSeal` has one in between.
+            let between = before.clone()
+            between.push_bytes(want(6, 7))
+            let fits = got.view_of() == before.view_of() || e == Event.FullSeal && got.view_of() == between.view_of()
+            if calls >= at && now.sealing == 0 { fits = fits || got.view_of() == spelled_rows(now)?.view_of() }
+            if e == Event.HalfSeal { fits = fits || got.view_of() == between.view_of() }
+            assert fits && Db.rows(copy) == n
+            for k in [0u64, 1, 2, 3, 4, 5] { assert copy.seen(BatchId { hi: k, lo: 1 }) }
+            if calls > 12 { retried = retried + 1 }
+            // It goes on as a database of its own.
+            put_batch(mut copy, 9)?
+            copy.seal()?
+            got.push_bytes(want(9, 10))
+            assert spelled_rows(Db.open(COPY, 1000)?)?.view_of() == got.view_of()
+        } }
+    } }
+    assert retried > 5
+}
+
+priv fn no_backup() -> bool needs { std.sys.Fs, std.tasks.Tasks } { let n: Option<u64> = try backup(DIR, COPY); n is .None }
+
+test "a backup that can't be made leaves nothing behind" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert no_backup() && !std.sys.Fs.exists(COPY)?
+        five_batches()?
+        let db = Db.open(DIR, 1000)?
+        db.seal()?
+        put_batch(mut db, 5)?
+        // Damage to any file is noticed, and the original isn't touched.
+        for name in ["data.pak", "index.pak", "ids.pak", "dict.pak", "MANIFEST"] {
+            let good = std.sys.Fs.read("${DIR}/${name}")?
+            let bad = good.clone()
+            bad[9] = bad[9] ^ 1
+            std.sys.Fs.write("${DIR}/${name}", bad)?
+            assert no_backup() && std.sys.Fs.read("${DIR}/${name}")? == bad
+            if std.sys.Fs.exists(COPY)? { for e in std.sys.Fs.list(COPY)? { assert e.name == "LOCK" } }
+            std.sys.Fs.write("${DIR}/${name}", good)?
+        }
+        // One that never rests can't be copied.
+        let st = std.sync.Shared.new_mutex<Meddler>(Meddler { db: db.clone(), event: Event.FullSeal, at: 0, calls: 0, every: true })
+        defer std.sync.Shared.release_mutex(move st)
+        provide { Meddling(st) } { assert no_backup() }
+        for e in std.sys.Fs.list(COPY)? { assert e.name == "LOCK" }
+        assert backup(DIR, COPY)? > 0
+        // Its keys come along, or the copy would be open to all.
+        let keys = Vec.new<AccessKey>()
+        keys.push(AccessKey { right: Right.Read, hash: hash_key("k"), name: "me" })
+        save_keys(DIR, keys)?
+        let _ = backup(DIR, "/locked")?
+        assert right_of(read_keys("/locked")? ?? Vec.new<AccessKey>(), "k") is .Some(_)
+        // Never over something else, least of all a database.
+        assert no_backup() && backup(COPY, "/third")? == Db.rows(Db.open(COPY, 1000)?)
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.Fs.write("/other/notes", [1, 2])?
+        let n: Option<u64> = try backup(DIR, "/other")
+        assert n is .None && std.sys.Fs.list("/other")?.len() == 1
+    }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Empty ones can be copied too.
+        create(DIR, ["a"])?
+        assert backup(DIR, COPY)? == 0 && Db.open(COPY, 1000)?.dict.names == ["a"]
+    }
+}
+
+test "power loss or a failed write during a backup leaves a whole copy or none" {
+    let whole: u64 = 0
+    let none: u64 = 0
+    for seed in 0..10u64 { for at in 1..80u64 { provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs } {
+        five_batches()?
+        let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before: seed == 1 })?
+        let n: Option<u64> = try backup(DIR, COPY)
+        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+        assert spelled_rows(Db.open(DIR, 1000)?)?.view_of() == want(0, 5).view_of()
+        if std.sys.Fs.exists("${COPY}/MANIFEST")? {
+            whole = whole + 1
+            assert spelled_rows(Db.open(COPY, 1000)?)?.view_of() == want(0, 5).view_of()
+        } else {
+            none = none + 1
+            assert n is .None
+            if std.sys.Fs.exists("${COPY}/data.pak")? { let d: Option<Db> = try Db.open(COPY, 1000); assert d is .None }
+        }
+    } } }
+    assert whole > 20 && none > 20
+    let refused: u64 = 0
+    for at in 1..40u64 { provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs } {
+        five_batches()?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+        let n: Option<u64> = try backup(DIR, COPY)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        if n is .None {
+            refused = refused + 1
+            if std.sys.Fs.exists(COPY)? { assert !std.sys.Fs.exists("${COPY}/MANIFEST")? && std.sys.Fs.list(COPY)?.len() <= 1 }
+            assert backup(DIR, COPY)? == 5 * STEP
+        }
+        assert spelled_rows(Db.open(COPY, 1000)?)?.view_of() == want(0, 5).view_of()
+    } }
+    assert refused > 8
+}

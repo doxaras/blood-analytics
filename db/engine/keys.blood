@@ -58,7 +58,7 @@ pub fn right_of(keys: Vec<AccessKey>, key: str) -> Option<Right> {
     .None
 }
 
-priv fn save_keys(dir: str, keys: Vec<AccessKey>) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn save_keys(dir: str, keys: Vec<AccessKey>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = write_keys(keys)
     // Only for the owner. One left behind by a crash could have other rights.
     if std.sys.Fs.exists("${dir}/KEYS.next")? { std.sys.Fs.remove("${dir}/KEYS.next")? }
