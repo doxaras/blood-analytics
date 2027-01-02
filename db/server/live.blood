@@ -58,7 +58,7 @@ priv fn pack(rows: engine.Chunk) -> engine.Packed needs { std.tasks.Tasks } {
 
 @derive(Copy) pub struct Stats { rows: u64, batches: u64, flushes: u64, duplicates: u64 }
 
-pub enum Reply { Stored, Duplicate, TooManyTexts, Failed, Removed(u64), Refused(str), Changed }
+pub enum Reply { Stored, Duplicate, TooManyTexts, Failed, Removed(u64), Refused(str), Changed, Busy }
 
 /// Rows to store, or with `remove` events to delete. With `days`, it is because they are older than that, and
 /// only happens if that is still how long the database keeps them.
@@ -232,7 +232,7 @@ priv fn expire(mut db: engine.Db, what: engine.Removal, days: u64, live: std.syn
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, engine.DbError }
 {
     // Without waiting, as all inserts would wait too. The keeper asks again in a second.
-    let lock = engine.try_lock_keys(db.dir) catch { std.sys.IoError { kind, .. } => return Reply.Refused("${kind} on KEYS.LOCK"), engine.DbError { .. } => return Reply.Changed }
+    let lock = engine.try_lock_keys(db.dir) catch { std.sys.IoError { kind, .. } => return Reply.Refused("${kind} on KEYS.LOCK"), engine.DbError { .. } => return Reply.Busy }
     defer std.sys.Fs.close_quiet(move lock)
     let now: Option<u64> = try engine.read_keep(db.dir)
     if now != .Some(days) { return Reply.Changed }

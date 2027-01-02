@@ -58,6 +58,8 @@ while old(): assert time.time() < end; time.sleep(.1)
 must("/insert", rows(10, TODAY - 8 * DAY, "old.")); shutil.rmtree(TO, ignore_errors=True); engine("backup", D, TO); engine("keep", TO, "7d")
 held = open(D + "/KEYS.LOCK", "a"); fcntl.flock(held, fcntl.LOCK_EX)
 shutil.copy(TO + "/KEEP", D + "/KEEP"); time.sleep(2.5); t = time.time(); must("/insert", rows(10, NOW, "new.")); assert time.time() - t < 2 and old() == 10
+assert os.stat(D + "/KEYS.LOCK").st_mode & 0o777 == os.stat(D + "/LOCK").st_mode & 0o777 == 0o600
+time.sleep(11); assert open(".data/keep.log").read().count("another program holds") == 1
 t = time.time(); stop(s); assert time.time() - t < 5; s = serve(); must("/insert", rows(10, NOW, "new.")); time.sleep(1.5); assert old() == 10
 held.close(); end = time.time() + 10
 while old(): assert time.time() < end; time.sleep(.1)

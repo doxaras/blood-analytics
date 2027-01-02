@@ -49,7 +49,7 @@ made = 0; took = []
 while time.time() < stop and not wrong:
     with lock: low, had, left = confirmed, set(there), set(gone)
     t = time.time(); out = engine("backup", D, TO); took.append(time.time() - t)
-    assert os.stat(TO).st_mode & 0o777 == 0o700 and all(os.stat(f"{TO}/{f}").st_mode & 0o77 == 0 for f in os.listdir(TO) if f != "LOCK")
+    assert os.stat(TO).st_mode & 0o777 == 0o700 and all(os.stat(f"{TO}/{f}").st_mode & 0o77 == 0 for f in os.listdir(TO))
     with lock: high, began = sent, set(leaving)
     x = names(TO); total = x.pop("total"); assert out == f"{total} events copied to {TO}\n" and sum(x.values()) == total, out
     n = sum(c for k, c in x.items() if k[0] != "p"); assert low <= n <= high, (low, n, high)

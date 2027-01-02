@@ -127,7 +127,7 @@ pub fn lock_keys(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoE
     // Every database has this file, even before its first row.
     must_be_whole(dir)?
     if !std.sys.Fs.exists("${dir}/LOCK")? { fail DbError { what: "${dir} is not a database; make one with: engine create ${dir}" } }
-    let fd = std.sys.Fs.open("${dir}/KEYS.LOCK", std.sys.OpenHow.Append)?
+    let fd = open_lock("${dir}/KEYS.LOCK")?
     errdefer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
     fd
@@ -136,8 +136,11 @@ pub fn lock_keys(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoE
 /// As `lock_keys`, but fails if another program has it: one that is paused could hold it for ever.
 pub fn try_lock_keys(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, DbError } { lock_file("${dir}/KEYS.LOCK", "the settings are being changed")? }
 
+/// A new one is only for the owner: whoever may open it may also hold it. Older ones keep their rights.
+priv fn open_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 384)? }
+
 priv fn lock_file(path: str, busy: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    let fd = open_lock(path)?
     match (try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)) {
         .Ok(_) => fd,
         .Err(e) => {

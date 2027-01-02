@@ -4,12 +4,15 @@ namespace server
 // changes, and when a new day begins (UTC). The committer does the deleting, as for a request.
 
 const RETRY_MS: u64 = 3600000
+/// So long may another program hold the settings before the log says so. Normally it takes a moment.
+const BUSY_MS: u64 = 10000
 
 /// `done`: the last time from before which everything went. After a refusal, the same number of days isn't
-/// tried again before `retry`, on a clock that only goes forward.
-pub struct Keeper { dir: str, done: u64, refused: u64, retry: u64, warned: bool }
+/// tried again before `retry`, on a clock that only goes forward. `busy`: since when another program holds
+/// the settings, on that clock, and whether the log says so.
+pub struct Keeper { dir: str, done: u64, refused: u64, retry: u64, warned: bool, busy: Option<(u64, bool)> }
 
-pub fn Keeper.new(dir: str) -> Keeper { Keeper { dir: dir.clone(), done: 0, refused: 0, retry: 0, warned: false } }
+pub fn Keeper.new(dir: str) -> Keeper { Keeper { dir: dir.clone(), done: 0, refused: 0, retry: 0, warned: false, busy: .None } }
 
 /// To be called about once a second, with the time and that of the other clock. `delete` takes the events from
 /// before a time, as they are kept for so many days, and answers as the committer does.
@@ -20,11 +23,14 @@ pub fn Keeper.step(mut k: Keeper, now: u64, steady: u64, delete: |u64, u64| -> O
     }
     k.warned = false
     let from = engine.keep_from(days, now)
-    if from == 0 { k.done = 0; k.refused = 0; return }
+    if from == 0 { k.done = 0; k.refused = 0; k.busy = .None; return }
     // Also if it is earlier than before, as events may have come in late.
     if from == k.done || days == k.refused && steady < k.retry { return }
     k.refused = 0
-    match delete(from, days) {
+    let got = delete(from, days)
+    if got is .Some(Reply.Busy) { Keeper.wait(mut k, steady, days); return }
+    k.busy = .None
+    match got {
         .Some(Reply.Removed(n)) => {
             k.done = from
             if n > 0 { std.sys.Stdio.eprintln("server: deleted ${n} events older than ${days} days") }
@@ -39,6 +45,16 @@ pub fn Keeper.step(mut k: Keeper, now: u64, steady: u64, delete: |u64, u64| -> O
         // The server is stopping.
         _ => { k.refused = days; k.retry = steady + RETRY_MS }
     }
+}
+
+/// Looks again in a second. Says so once if it takes long, as the events stay meanwhile.
+priv fn Keeper.wait(mut k: Keeper, steady: u64, days: u64) needs { std.sys.Stdio } {
+    let (since, told) = k.busy ?? (steady, false)
+    if !told && steady >= since + BUSY_MS {
+        std.sys.Stdio.eprintln("server: events older than ${days} days stay for now, as another program holds ${k.dir}/KEYS.LOCK; is an engine command paused?")
+        told = true
+    }
+    k.busy = .Some((since, told))
 }
 
 /// Once, until it can be read again.
