@@ -1,7 +1,7 @@
 """python3 -I bench/delete.py [SECONDS] [KILLS]: deleting over HTTP. First who may do it. Then users are deleted while others
 insert and ask: an answer has all rows of a user or none, and none once the deletion was confirmed. Then the server is
 killed while it deletes: afterwards all of a user's rows are there or none, and no file holds their text any more."""
-import atexit, http.client, os, random, shutil, struct, subprocess, sys, threading, time
+import atexit, http.client, resource, socket, os, random, shutil, struct, subprocess, sys, threading, time
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 15; KILLS = int(sys.argv[2]) if len(sys.argv) > 2 else 15
 D, PORT = ".data/delete", 18151; DAY = 86400000; NOW = int(time.time() * 1000); shutil.rmtree(D, ignore_errors=True)
@@ -10,6 +10,7 @@ def engine(*a, ok=True):
 def serve():
     s = subprocess.Popen(["out/server", "serve", D, str(PORT)], stderr=subprocess.PIPE, text=True); atexit.register(s.kill); assert "listening" in (x := s.stderr.readline()), x; return s
 def stop(s): s.terminate(); e = s.stderr.read(); assert s.wait() == 0, e
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]), resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 key = None; mine = threading.local()   # `c`: a connection that the thread keeps
 def ask(path, body=b"", k=None, **h):
     c, k = getattr(mine, "c", None) or http.client.HTTPConnection("127.0.0.1", PORT, timeout=120), k or key
@@ -104,11 +105,23 @@ def merge(n):
 @guard
 def still(n):
     while time.time() < stop_at[0]: must("/query", b"SELECT count() FROM events"); must("/stats"); done["asked"] += 2; time.sleep(.01)
-crew = [threading.Thread(target=f, args=(n,)) for f, k in ((press, 250), (merge, 1), (still, 4)) for n in range(k)]
+crew = [threading.Thread(target=f, args=(n,)) for f, k in ((press, 500), (merge, 1), (still, 4)) for n in range(k)]
 for t in crew: t.start()
 for t in crew: t.join()
 assert not wrong, wrong[:3]
 assert set(codes) <= {200, 503} and 200 in codes, set(codes); assert must("/delete", b"user=899") == f"deleted {codes.count(200)}\n"
+# Many large bodies that are complete at the same moment: reading them takes all threads, but nobody else is turned away.
+big = rows(899, 1, NOW, "k") * 60000 + rows(899, 1, NOW + 9 * DAY, "k"); socks = []     # the last row makes it invalid
+for _ in range(400):
+    c = socket.create_connection(("127.0.0.1", PORT), timeout=60); socks.append(c)
+    c.sendall(f"POST /insert HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Length: {len(big)}\r\n\r\n".encode() + big[:-1])
+stop_at[0] = time.time() + 2; crew = [threading.Thread(target=still, args=(n,)) for n in range(8)]
+for t in crew: t.start()
+for c in socks: c.sendall(big[-1:])
+for t in crew: t.join()
+got = [int(c.recv(1000)[9:12]) for c in socks]; [c.close() for c in socks]
+assert not wrong, wrong[:3]
+assert set(got) <= {400, 503} and 400 in got, set(got)
 late = []; t = threading.Thread(target=lambda: late.append(ask("/merge"))); t.start(); time.sleep(.02); stop(s); t.join(); assert late == [(200, "deleted 0\n")], late
 
 # Killed at any moment: all or nothing, and once it is gone, no trace.

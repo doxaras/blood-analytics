@@ -43,10 +43,10 @@ pub fn Gate.pass<R>(g: Gate, f: || -> R) -> Option<R> {
 }
 
 /// Separate lines for large and small queries, so that a small one never waits for large ones. A large
-/// one takes more memory too, so few of them run together.
-pub struct Gates { large: Gate, small: Gate }
+/// one takes more memory too, so few of them run together. Inserts and deletions have places, but no lines.
+pub struct Gates { large: Gate, small: Gate, inserts: Gate, deletions: Gate }
 
-pub fn Gates.close(move g: Gates) { let Gates { large, small } = move g; Gate.close(move large); Gate.close(move small) }
+pub fn Gates.close(move g: Gates) { let Gates { large, small, inserts, deletions } = move g; Gate.close(move large); Gate.close(move small); Gate.close(move inserts); Gate.close(move deletions) }
 
 /// Shares the cores. Each running query splits its work for its part of them, where a small one counts
 /// a quarter, as it is soon done and a large one keeps the width it starts with.

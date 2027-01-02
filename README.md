@@ -125,7 +125,7 @@ sequenceDiagram
 The block index tells beforehand about how many rows a query will read; above 4 million it is large. So a dashboard's short
 question doesn't wait behind somebody's retention report. The running queries share the cores, and all SQL
 queries together one allowance of 2 GB for their large group tables. Small tables, sorted rows and analytics commands don't count towards it. When 60 large or 24 small ones are already waiting, the next is told to come back
-later (503). Inserts have their own share of the HTTP workers, so queries can't take them all, nor can inserts take those of the queries: up to 72 wait for the disk at a time, and more get a 503 to retry.
+later (503). Inserts have their own share of the HTTP workers, so queries can't take them all, nor can inserts take those of the queries: up to 68 wait for the disk at a time, and more get a 503 to retry.
 
 **An analysis** never sorts all events. Blocks are in time order, so handing out their rows by user keeps each user's events in
 order too. Only users with late events need theirs sorted.
@@ -262,6 +262,8 @@ dashboard takes its key from `ANALYTICS_KEY`.
 To let other machines in, put an HTTPS proxy such as Caddy or nginx in front, because **keys and data travel unencrypted** otherwise, and start the
 server with `--need-keys`. It then refuses to start if the file with the keys, `DIR/KEYS`, is missing, for example after an incomplete
 restore. Without that option such a database would be open again. While the server runs, a missing or damaged file keeps everybody out.
+Stopping the server lets requests finish, for up to a minute, so whatever manages it should wait that long before killing it. That would lose
+no confirmed event, but waiting clients would get no answer.
 `--listen 0.0.0.0` accepts other machines directly, and always needs keys.
 
 A query may wait and run for 60 seconds together, or `--max-seconds N`. It is stopped at the next step after that, which took up to
