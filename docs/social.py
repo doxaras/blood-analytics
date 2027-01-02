@@ -16,7 +16,8 @@ def at(c, x, y, size, s, w=None, extra=""): return f'<div class="a {c}" style="l
 def dash(x, y, w): return f'<div class="a d" style="left:{x}px;top:{y}px;width:{w}px">{DASH}</div>'
 WHAT = "An open-source analytics database written from scratch in Blood"
 PAGES = {
- "wide-dark": (1200, 675, "dark", dash(540, 50, 830) + at("name", 56, 46, 27, "blood-analytics") + at("up", 56, 136, 38, "Up to") + at("six", 48, 186, 210, "6×") + at("than", 56, 382, 42, "faster than<br>ClickHouse") + at("what", 56, 492, 20, WHAT, 400) + at("note", 56, 628, 13.5, NOTE, 1100)),
+ "wide-dark": (1200, 675, "dark", dash(540, 50, 830) + at("name", 56, 46, 27, "blood-analytics") + at("up", 56, 136, 38, "Up to") + at("six", 48, 186, 210, "6×") + at("than", 56, 382, 42, "faster than<br>ClickHouse") + at("what", 56, 492, 20, WHAT, 400) + at("note", 56, 626, 15, NOTE, 1110)),
+ "github-blue": (1280, 640, "blue", dash(570, 62, 790) + at("name", 60, 54, 30, "blood-analytics") + at("up", 60, 132, 42, "Up to") + at("six", 51, 184, 220, "6×") + at("than", 60, 388, 50, "faster than<br>ClickHouse") + at("note", 60, 530, 14, NOTE, 430)),
  "square-blue": (1080, 1080, "blue", at("name", 64, 44, 32, "blood-analytics") + at("up", 64, 112, 42, "Up to") + at("six", 55, 168, 212, "6×") + at("than", 370, 190, 66, "faster than<br>ClickHouse") + dash(64, 384, 952) + at("note", 64, 1026, 14.5, NOTE, 952)),
  "portrait-light": (1080, 1350, "light", at("name", 64, 52, 34, "blood-analytics") + at("up", 64, 124, 46, "Up to") + at("six", 52, 184, 280, "6×") + at("than", 64, 444, 68, "faster than ClickHouse") + at("what", 64, 534, 29, WHAT, 950) + dash(64, 606, 952) + at("note", 64, 1262, 17, NOTE, 952)),
  "story-dark": (1080, 1920, "dark", at("name", 72, 250, 38, "blood-analytics") + at("up", 72, 390, 58, "Up to") + at("six", 54, 470, 420, "6×") + at("than", 72, 866, 84, "faster than<br>ClickHouse") + dash(72, 1100, 936) + at("note", 72, 1740 - 10, 18, NOTE, 936)),
