@@ -125,6 +125,7 @@ pub fn lock_dir(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoEr
 /// Against two programs changing the keys at once. A server that runs doesn't hold it.
 priv fn lock_keys(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     // Every database has this file, even before its first row.
+    must_be_whole(dir)?
     if !std.sys.Fs.exists("${dir}/LOCK")? { fail DbError { what: "${dir} is not a database; make one with: engine create ${dir}" } }
     let fd = std.sys.Fs.open("${dir}/KEYS.LOCK", std.sys.OpenHow.Append)?
     errdefer std.sys.Fs.close_quiet(move fd)
@@ -162,7 +163,7 @@ fn put(path: str, how: std.sys.OpenHow, bytes: [u8]) needs { std.sys.Fs } fails 
 const COPYING: str = "COPYING"
 
 /// Without this, a copy of which there is nothing yet would be taken for a new database, open to all.
-fn must_be_whole(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
+pub fn must_be_whole(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, DbError } {
     if std.sys.Fs.exists("${dir}/${COPYING}")? { fail DbError { what: "${dir} is a backup that was cut short or failed; delete it, and make a new one" } }
 }
 

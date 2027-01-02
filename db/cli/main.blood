@@ -233,7 +233,7 @@ priv fn run(a: Vec<str>) needs { std.os.Libc, std.tasks.Tasks, std.sys.Fs, std.s
     if n == 3 && a[0] == "story-rows" { story_rows(std.num.parse_u64(a[1])?, std.num.parse_u64(a[2])?, how)?; return }
     if a.len() == 2 && a[0] == "verify" { verify(a[1])?; return }
     if a.len() == 5 && a[0] == "ingest" { ingest(a[1], std.num.parse_u64(a[2])?, std.num.parse_u64(a[3])?, std.num.parse_u64(a[4])?)?; return }
-    if a.len() == 3 && a[0] == "gen" { gen(a[1], std.num.parse_u64(a[2])?)?; return }
+    if a.len() == 3 && a[0] == "gen" { engine.must_be_whole(a[1])?; gen(a[1], std.num.parse_u64(a[2])?)?; return }
     if a.len() == 2 && a[0] == "rowbinary" { rowbinary(std.num.parse_u64(a[1])?)?; return }
     if a.len() == 3 && a[0] == "pack" { pack(a[1], a[2], .None)?; return }
     if a.len() >= 4 && a[0] == "pack" { pack(a[1], a[2], .Some(a.slice(3, a.len())))?; return }

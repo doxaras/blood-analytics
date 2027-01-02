@@ -66,11 +66,15 @@ assert engine("analytics", D, "report events,users,revenue by name") == want
 shutil.rmtree(D); engine("backup", TO, D); assert engine("analytics", D, "report events,users,revenue by name") == want
 before = files(D); assert run("backup", TO, D).returncode and files(D) == before, "it wrote over a database"
 # A confirmed event that got damaged must not go missing without a word.
-w = max((f for f in before if f.startswith("wal.")), default=None, key=lambda f: int(f[4:]))
-if w and before[w]:
-    b = bytearray(before[w]); b[-5] ^= 1; open(f"{D}/{w}", "wb").write(b); shutil.rmtree(TO); r = run("backup", D, TO)
-    assert r.returncode and "damaged" in r.stderr, r
-    open(f"{D}/{w}", "wb").write(before[w])
+s = subprocess.Popen(["out/server", "serve", D, str(PORT)], stderr=subprocess.PIPE, text=True); atexit.register(s.kill); assert "listening" in s.stderr.readline()
+must("/insert", rows(7, 100, NOW, "last")); s.kill(); s.wait(); before = files(D)
+w = max((f for f in before if f.startswith("wal.")), key=lambda f: int(f[4:])); assert before[w]
+b = bytearray(before[w]); b[-5] ^= 1; open(f"{D}/{w}", "wb").write(b); shutil.rmtree(TO); r = run("backup", D, TO)
+assert r.returncode and "damaged" in r.stderr, r
+assert run("add-key", TO, "x", "read").returncode and run("gen", TO, "1000").returncode, "a failed backup was written to"
+open(f"{D}/{w}", "wb").write(before[w]); shutil.rmtree(TO); engine("backup", D, TO); want = engine("analytics", TO, "report events,users,revenue by name"); assert "last" in want
+other = D.replace("backup", "BACKUP")
+if os.path.exists(other): assert run("backup", D, other + "/wal.9").returncode and files(D) == before, "it went inside the original"
 # Killed halfway.
 rnd = random.Random(3); t = time.time(); shutil.rmtree(TO); engine("backup", D, TO); one = time.time() - t; whole = part = nothing = 0
 for _ in range(KILLS):

@@ -155,19 +155,28 @@ test "power loss or a failed write during a backup leaves a whole copy or none" 
     } } }
     assert whole > 20 && none > 20
     let refused: u64 = 0
-    for at in 1..40u64 { provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs } {
+    let unconfirmed: u64 = 0
+    for at in 1..90u64 { provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs } {
         five_batches()?
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
         let n: Option<u64> = try backup(DIR, COPY)
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
         if n is .None {
             refused = refused + 1
-            if std.sys.Fs.exists("${COPY}/${COPYING}")? { assert only_marks()? }
+            // Whole if only the last step failed, and closed otherwise, but never an empty database.
+            let begun = false
+            if std.sys.Fs.exists(COPY)? { for e in std.sys.Fs.list(COPY)? { begun = begun || e.name != "LOCK" } }
+            if begun && !std.sys.Fs.exists("${COPY}/${COPYING}")? {
+                unconfirmed = unconfirmed + 1
+                assert spelled_rows(Db.open(COPY, 1000)?)?.view_of() == want(0, 5).view_of()
+                continue
+            }
+            if begun { assert only_marks()? }
             assert backup(DIR, COPY)? == 5 * STEP
         }
         assert spelled_rows(Db.open(COPY, 1000)?)?.view_of() == want(0, 5).view_of()
     } }
-    assert refused > 8
+    assert refused > 8 && unconfirmed > 0
 }
 
 /// What others do while a backup runs: at the `at`th look at `path`, `bytes` are written to `into`.
@@ -201,6 +210,10 @@ test "the end of a log is cut off only if it was being written" {
         std.sys.Fs.write("${DIR}/wal.1", part)?
         // Nobody finishes it, so it could be damage.
         assert no_backup() && only_marks()? && std.sys.Fs.read("${DIR}/wal.1")? == part
+        // A server that starts cuts it off.
+        assert backup_beside(Other { path: "${DIR}/wal.1", at: 2, into: "${DIR}/wal.1", bytes: log[0..first].to_vec(), calls: 0 }) == .Some(STEP)
+        std.sys.Fs.remove_tree(COPY)?
+        std.sys.Fs.write("${DIR}/wal.1", part)?
         // It was being written: the copy is that of the moment before.
         assert backup_beside(Other { path: "${DIR}/wal.1", at: 3, into: "${DIR}/wal.1", bytes: log.clone(), calls: 0 }) == .Some(STEP)
         assert spelled_rows(Db.open(COPY, 1000)?)?.view_of() == want(0, 1).view_of()
