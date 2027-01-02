@@ -5,7 +5,8 @@
 set -eu
 cd "$(dirname "$0")/.."; P=$(pwd)
 v=$(sed -n 's/^ *version: "\(.*\)"/\1/p' db/server/package.blood); [ "$v" = "$(sed -n 's/^ *version: "\(.*\)"/\1/p' db/cli/package.blood)" ]
-unset BLOOD_CPU
+# Without the second, Linux programs refuse to start on glibc older than 2.36.
+unset BLOOD_CPU; export BLOOD_NO_RELR=1
 rm -rf out/release; d=out/release/blood-analytics-$v; mkdir -p "$d/licenses"
 for x in cli:engine server:server dash:dash; do (cd db; ../b build "${x%:*}.main" -o "$P/$d/${x#*:}"); done
 cp release/demo release/README.txt LICENSE "$d/"
@@ -15,6 +16,7 @@ if [ "$(uname -s)" = Linux ]; then
   # Newer systems run what was built on older ones, but not the other way round.
   need=$(for x in engine server dash; do objdump -T "$d/$x"; done | grep -o 'GLIBC_[0-9.]*' | sed s/GLIBC_// | sort -V | tail -1)
   [ "$(printf '%s\n2.34\n' "$need" | sort -V | tail -1)" = 2.34 ] || { echo "needs glibc $need; README.txt says 2.34" >&2; exit 1; }
+  ! objdump -p "$d/engine" "$d/server" "$d/dash" | grep GLIBC_ABI || { echo "systems with glibc 2.34 or 2.35 refuse that" >&2; exit 1; }
 fi
 a=blood-analytics-$(uname -s)-$(uname -m).tar.gz
 # No names of users, and nothing that only macOS understands.
