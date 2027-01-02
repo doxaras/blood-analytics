@@ -230,11 +230,13 @@ pub fn commit_loop(move db: engine.Db, jobs: std.sync.Channel<Job>, todo: std.sy
 priv fn remove(mut db: engine.Db, what: engine.Removal, live: std.sync.Shared<std.sync.Mutex<Live>>) -> Reply
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, engine.DbError }
 {
+    let (epoch, gen) = (db.epoch, db.packs.gen)
     let out = try { Reply.Removed(db.remove(what)?) } catch {
         std.sys.IoError { kind, .. } => if db.broken { fail engine.DbError { what: "${kind} while deleting" } } else { Reply.Refused("${kind} while deleting; try again") },
         engine.DbError { what } => if db.broken { fail engine.DbError { what } } else { Reply.Refused(what) },
     }
     // Even if nothing was deleted, the log may have been packed.
+    if db.epoch == epoch && db.packs.gen == gen { return out }
     let new = std.sync.Shared.new_mutex(load_sealed(db.dir, db.packs, db.past, db.dict.names.len())?)
     let dict = std.sync.Shared.with_mutex(live, |mut l: Live| -> std.sync.Shared<std.sync.Mutex<engine.Dict>> { l.dict.share() })
     defer std.sync.Shared.release_mutex(move dict)

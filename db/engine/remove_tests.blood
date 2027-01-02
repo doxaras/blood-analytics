@@ -229,7 +229,7 @@ test "deleting keeps exactly the other rows and merges blocks, whatever their si
             db.append(c)?
             if k % 3 > 0 { db.seal()? }
         }
-        let pace = Pace { blocks: 1 + round % 6, waiting: if round % 3 == 0 { 500 } else { 1000000 }, full: 1 + round * 37 % 200 }
+        let pace = Pace { rows: 1 + round % 6 * 150, waiting: if round % 3 == 0 { 500 } else { 1000000 }, full: 1 + round * 37 % 200 }
         for step in 0..3u64 {
             let what = match step {
                 0 => Removal { users: [3u32, 19, std.u32.MAX, 4000000000], before: 0 },
@@ -322,6 +322,16 @@ test "deleting refuses damage, pending seals and odd requests" {
         let r: Option<u64> = try { .Some(db.remove(Removal.nothing())?) } catch { DbError { .. } => .None, std.sys.IoError { .. } => .None }
         assert r is .None && !db.broken && db.packs.gen == 1 && !std.sys.Fs.exists("/db/data.2.pak")?
         std.sys.Fs.write("/db/data.1.pak", good)?
+        // A wrong index would move rows to other users, so it isn't trusted either, and nothing is touched.
+        let index = std.sys.Fs.read("/db/index.1.pak")?
+        put_batch(mut db, 5)?
+        for at in [0u64, 9, 56, 80, 88, 96, 104, 112, 250] {
+            let x = index.clone()
+            x[at] = x[at] ^ 64
+            std.sys.Fs.write("/db/index.1.pak", x)?
+            assert refuses(mut db, Removal.nothing()) && !db.broken && db.mem.kind.len() == STEP
+        }
+        std.sys.Fs.write("/db/index.1.pak", index)?
         // Any change to the manifest is noticed.
         let m = std.sys.Fs.read("/db/MANIFEST")?
         for i in 0..m.len() { let x = m.clone(); x[i] = x[i] ^ 1; std.sys.Fs.write("/db/MANIFEST", x)?; assert wont_open() }

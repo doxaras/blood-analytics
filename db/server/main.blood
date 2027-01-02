@@ -9,15 +9,21 @@ const DELETE: u32 = 6
 const MERGE: u32 = 7
 /// Longest SQL text.
 const MAX_SQL: u64 = 65536
+/// When stopping, requests get this long to finish. A deletion may take a while, and inserts wait for it.
+const DRAIN_MS: u64 = 60000
 const MAX_BODY: u64 = 8388608
 /// Longest list of users to delete.
 const MAX_REMOVAL: u64 = 131072
-/// Requests waiting for a flush at the same time, each on its own thread. More get a 503.
-const WORKERS: u64 = 176
+/// Inserts waiting for the committer at the same time, each on its own thread. More get a 503. Deletions
+/// have a few places more, so that inserts can't keep them out.
+const COMMITS: u64 = 72
+const DELETIONS: u64 = 4
+/// Threads. However many inserts wait, for example behind a deletion, all queries that may run or wait
+/// have one, and some are left for short requests. The package allows about 190.
+const WORKERS: u64 = COMMITS + DELETIONS + LARGE_RUNNING + LARGE_WAITING + SMALL_RUNNING + SMALL_WAITING + 4
 /// Queries that look at more rows than this are large.
 const LARGE: u64 = 4000000
-/// Large and small queries that run at the same time, and how many more of each may wait. That leaves
-/// 80 workers to inserts.
+/// Large and small queries that run at the same time, and how many more of each may wait.
 const LARGE_RUNNING: u64 = 4
 const LARGE_WAITING: u64 = 60
 const SMALL_RUNNING: u64 = 8
@@ -76,7 +82,10 @@ priv fn given(req: http.Request) -> Option<Vec<str>> fails { engine.BadRows } {
 }
 
 /// Hands a job to the committer and waits for its answer. `None` if the server is stopping.
-priv fn commit(jobs: std.sync.Channel<Job>, move rows: engine.Batch, id: Option<engine.BatchId>, move remove: Option<engine.Removal>) -> Option<Reply> {
+priv fn commit(jobs: std.sync.Channel<Job>, waiting: std.sync.Shared<std.sync.Atomic<u64>>, move rows: engine.Batch, id: Option<engine.BatchId>, move remove: Option<engine.Removal>) -> Option<Reply> {
+    defer { let _ = waiting.with { a => a.fetch_sub(1, std.sync.Ordering.AcqRel) } }
+    let before = waiting.with { a => a.fetch_add(1, std.sync.Ordering.AcqRel) }
+    if before >= COMMITS + (if remove is .Some(_) { DELETIONS } else { 0u64 }) { return .Some(Reply.Refused("too many inserts waiting; try again")) }
     let done = std.sync.Channel.new<Reply>(1)
     defer std.sync.Channel.release(move done)
     match jobs.send(Job { rows, id, remove, reply: done.sink() }) {
@@ -91,12 +100,12 @@ priv fn commit(jobs: std.sync.Channel<Job>, move rows: engine.Batch, id: Option<
 }
 
 /// Deletes the events that `text` describes, or only merges blocks.
-priv fn delete(jobs: std.sync.Channel<Job>, text: Option<str>) -> http.Response needs { std.sys.Clock } {
+priv fn delete(jobs: std.sync.Channel<Job>, waiting: std.sync.Shared<std.sync.Atomic<u64>>, text: Option<str>) -> http.Response needs { std.sys.Clock } {
     let what = engine.Removal.nothing()
     if text is .Some(s) {
         what = engine.Removal.parse(s, (std.time.wall_ns() / 1000000).to_u64()) catch { engine.DbError { what } => return http.Response.text(400u16, "${what}\n") }
     }
-    match commit(jobs, engine.Batch.plain(engine.empty_chunk()), .None, .Some(what)) {
+    match commit(jobs, waiting, engine.Batch.plain(engine.empty_chunk()), .None, .Some(what)) {
         .Some(Reply.Removed(n)) => http.Response.text(200u16, "deleted ${n}\n"),
         .Some(Reply.Refused(why)) => http.Response.text(503u16, "${why}\n"),
         .None => http.Response.text(503u16, "shutting down\n"),
@@ -104,16 +113,17 @@ priv fn delete(jobs: std.sync.Channel<Job>, text: Option<str>) -> http.Response 
     }
 }
 
-priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, names: Vec<str>, first: u64) -> http.Response needs { std.sys.Clock } {
+priv fn insert(req: http.Request, jobs: std.sync.Channel<Job>, waiting: std.sync.Shared<std.sync.Atomic<u64>>, names: Vec<str>, first: u64) -> http.Response needs { std.sys.Clock } {
     let rows = try { engine.read_named(req.body_bytes(), given(req)?, names, first)? } catch { engine.BadRows { what } => return http.Response.text(400u16, "${what}\n") }
     let n = rows.rows.kind.len()
     if n == 0 { return http.Response.text(400u16, "no rows\n") }
     let limit = (std.time.wall_ns() / 1000000).to_u64() + MAX_AHEAD_MS
     for i in 0..n { if engine.u64_at(rows.rows.ts, i) > limit { return http.Response.text(400u16, "ts is more than a day ahead of the server's clock\n") } }
     let id: Option<engine.BatchId> = if req.header("Idempotency-Key") is .Some(k) { .Some(engine.BatchId.of(std.bytes.of_str(k))) } else { .None }
-    match commit(jobs, move rows, id, .None) {
+    match commit(jobs, waiting, move rows, id, .None) {
         .None => http.Response.text(503u16, "shutting down\n"),
         .Some(Reply.Stored) => http.Response.text(200u16, "stored ${n}\n"),
+        .Some(Reply.Refused(why)) => http.Response.text(503u16, "${why}\n"),
         .Some(Reply.TooManyTexts) => http.Response.text(400u16, "a property would have more than ${engine.MAX_TEXTS - 1} different texts\n"),
         .Some(Reply.Duplicate) => http.Response.text(200u16, "duplicate\n"),
         _ => http.Response.text(503u16, "not confirmed; retry with the same Idempotency-Key\n"),
@@ -135,12 +145,12 @@ priv fn ask(gates: std.sync.Shared<Gates>, live: std.sync.Shared<std.sync.Mutex<
     gates.with { g => if large { Gate.pass(g.large, || respond(live, q, text, deadline)) } else { Gate.pass(g.small, || respond(live, q, text, deadline)) } } ?? http.Response.text(503u16, "too many queries\n")
 }
 
-priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mutex<Live>>, gates: std.sync.Shared<Gates>, names: Vec<str>, first: u64, seconds: u64): http.WorkerHandler
+priv layer Work(jobs: std.sync.Channel<Job>, waiting: std.sync.Shared<std.sync.Atomic<u64>>, live: std.sync.Shared<std.sync.Mutex<Live>>, gates: std.sync.Shared<Gates>, names: Vec<str>, first: u64, seconds: u64): http.WorkerHandler
     needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(match meta.route_id {
-            INSERT => insert(req, jobs, names, first),
+            INSERT => insert(req, jobs, waiting, names, first),
             QUERY => {
                 let q: Option<u64> = try std.num.parse_u64(req.param(0) ?? "")
                 match q {
@@ -158,8 +168,8 @@ priv layer Work(jobs: std.sync.Channel<Job>, live: std.sync.Shared<std.sync.Mute
                 let text = std.bytes.to_str(req.body_bytes()) ?? ""
                 ask(gates, live, ANALYZE, text, seconds)
             }
-            DELETE => delete(jobs, .Some(std.bytes.to_str(req.body_bytes()) ?? "")),
-            MERGE => delete(jobs, .None),
+            DELETE => delete(jobs, waiting, .Some(std.bytes.to_str(req.body_bytes()) ?? "")),
+            MERGE => delete(jobs, waiting, .None),
             _ => {
                 let s = std.sync.Shared.with_mutex(live, |mut l: Live| -> Stats { l.stats })
                 http.Response.text(200u16, "rows ${s.rows}\nbatches ${s.batches}\nflushes ${s.flushes}\nduplicates ${s.duplicates}\n")
@@ -185,18 +195,20 @@ priv fn serve(dir: str, port: u16, listen: std.sys.Ipv4Addr, seconds: u64, need_
     let first = db.past.first
     let live = std.sync.Shared.new_mutex<Live>(Live.of(db)?)
     defer std.sync.Shared.release_mutex_with(move live, |move l: Live| { l.close() })
-    let jobs = std.sync.Channel.new<Job>(WORKERS)
+    let jobs = std.sync.Channel.new<Job>(COMMITS + DELETIONS)
     defer std.sync.Channel.close_drain(move jobs, |move j: Job| {
         let Job { reply, .. } = move j
         std.sync.Sink.release(move reply)
     })
+    let waiting = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move waiting)
     let gates = std.sync.Shared.new<Gates>(Gates { large: Gate.new(LARGE_RUNNING, LARGE_WAITING), small: Gate.new(SMALL_RUNNING, SMALL_WAITING) })
     defer std.sync.Shared.release_with(move gates, |move g: Gates| { Gates.close(move g) })
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: WORKERS }, workers: WORKERS, max_response_bytes: MAX_ANSWER + 65536 })?
     defer pool.release()
     let watch = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { watch.close() ?? () }
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: listen.bits(), port, config: http.Config { max_body: MAX_BODY, idle_ms: 30000, read_progress_ms: 10000 }, max_conns: 1024 })?
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: listen.bits(), port, config: http.Config { max_body: MAX_BODY, idle_ms: 30000, read_progress_ms: 10000 }, drain_ms: DRAIN_MS, max_conns: 1024 })?
     defer handle.release()
     std.sys.Stdio.eprintln("server: ${db.rows()} rows, listening on ${listen.text()}:${srv.port()}, ${if locked { "with keys" } else { "open to every program on this machine" }}")
     if !local { std.sys.Stdio.eprintln("server: keys and data travel unencrypted; put an HTTPS proxy in front") }
@@ -209,7 +221,7 @@ priv fn serve(dir: str, port: u16, listen: std.sys.Ipv4Addr, seconds: u64, need_
     let done = std.sync.Channel.new<Option<engine.Packs>>(1)
     defer std.sync.Channel.release(move done)
     let broken = std.sync.Atomic.new<bool>(false)
-    provide { Share(gates), http.SseHub.None, Work(jobs, live, gates, names, first, seconds) } {
+    provide { Share(gates), http.SseHub.None, Work(jobs, waiting, live, gates, names, first, seconds) } {
         scope {
             let committer = fork { if hand.try_recv() is .Ok(mine) { commit_loop(move mine, jobs, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) } }
             let sealer = fork { seal_loop(dir, todo, done, live, || { broken.store(true, std.sync.Ordering.Release); handle.shutdown() }) }

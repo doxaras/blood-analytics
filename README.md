@@ -125,7 +125,7 @@ sequenceDiagram
 The block index tells beforehand about how many rows a query will read; above 4 million it is large. So a dashboard's short
 question doesn't wait behind somebody's retention report. The running queries share the cores, and all SQL
 queries together one allowance of 2 GB for their large group tables. Small tables, sorted rows and analytics commands don't count towards it. When 60 large or 24 small ones are already waiting, the next is told to come back
-later (503). Inserts have their own share of the HTTP workers, so queries can't take them all.
+later (503). Inserts have their own share of the HTTP workers, so queries can't take them all, nor can inserts take those of the queries: up to 72 wait for the disk at a time, and more get a 503 to retry.
 
 **An analysis** never sorts all events. Blocks are in time order, so handing out their rows by user keeps each user's events in
 order too. Only users with late events need theirs sorted.
@@ -293,7 +293,8 @@ deleted, once they are gone for good. **They can't be restored.**
   crash, either all of the events are there or none. Every block's checksum is checked first; if one is wrong, nothing is deleted.
 - **Meanwhile,** questions are answered from the old files, and inserts wait. Deleting one user from 17.8 million events
   took 0.4 s on a Mac with an M4 Pro. Every deletion costs about the same, so put many users in one request.
-  It needs room on the disk for a second copy.
+  It needs room on the disk for a second copy; without it, the deletion is refused. If not even the log can be packed, the server
+  stops, as after any failed write, and continues where it was once there is room.
 - **Blocks get merged** on the way: all rows are put in order of time, so events that arrived late no longer make questions about a
   few days read more blocks than needed.
 - Versions from before this feature can't open a database in which something was deleted or merged.

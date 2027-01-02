@@ -1,21 +1,21 @@
 """python3 -I bench/delete.py [SECONDS] [KILLS]: deleting over HTTP. First who may do it. Then users are deleted while others
 insert and ask: an answer has all rows of a user or none, and none once the deletion was confirmed. Then the server is
 killed while it deletes: afterwards all of a user's rows are there or none, and no file holds their text any more."""
-import http.client, os, random, shutil, struct, subprocess, sys, threading, time
+import atexit, http.client, os, random, shutil, struct, subprocess, sys, threading, time
 os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 15; KILLS = int(sys.argv[2]) if len(sys.argv) > 2 else 15
 D, PORT = ".data/delete", 18151; DAY = 86400000; NOW = int(time.time() * 1000); shutil.rmtree(D, ignore_errors=True)
 def engine(*a, ok=True):
     r = subprocess.run(["out/engine", *a], capture_output=True, text=True); assert (r.returncode == 0) == ok, (a, r); return (r.stdout + r.stderr).strip()
 def serve():
-    s = subprocess.Popen(["out/server", "serve", D, str(PORT)], stderr=subprocess.PIPE, text=True); assert "listening" in (x := s.stderr.readline()), x; return s
+    s = subprocess.Popen(["out/server", "serve", D, str(PORT)], stderr=subprocess.PIPE, text=True); atexit.register(s.kill); assert "listening" in (x := s.stderr.readline()), x; return s
 def stop(s): s.terminate(); e = s.stderr.read(); assert s.wait() == 0, e
 key = None; mine = threading.local()   # `c`: a connection that the thread keeps
 def ask(path, body=b"", k=None, **h):
     c, k = getattr(mine, "c", None) or http.client.HTTPConnection("127.0.0.1", PORT, timeout=120), k or key
     if k: h["Authorization"] = "Bearer " + k
     c.request("GET" if path == "/stats" else "POST", path, body, {a.replace("_", "-"): b for a, b in h.items()}); r = c.getresponse(); return r.status, r.read().decode()
-def must(*a, **h): s, t = ask(*a, **h); assert s == 200, (a[0], a[1][:100], s, t); return t
+def must(*a, **h): s, t = ask(*a, **h); assert s == 200, (a[:2], s, t); return t
 def text(s): return bytes([len(s)]) + s.encode()
 def rows(user, n, t, name): return b"".join(struct.pack("<QIBBII", t + i * 977, user, i % 8, 1, 5, 100) + text(name) for i in range(n))
 def names(): return {l.split("\t")[0]: int(l.split("\t")[1]) for l in must("/analytics", b"report events by name").strip().split("\n")[1:]}
@@ -92,6 +92,24 @@ try:
     assert not [f for n in list(gone)[:50] for f in traces(n)]
 finally: stop(s)
 assert engine("analytics", D, "report events").split("\n")[-1] == f"total\t{10 + other[1]}"
+
+# However many inserts wait behind a deletion, questions are answered; and stopping the server waits for both.
+s = serve(); codes = []; stop_at[0] = time.time() + 5
+@guard
+def press(n):
+    while time.time() < stop_at[0]: codes.append(ask("/insert", rows(899, 1, NOW, "k"))[0])
+@guard
+def merge(n):
+    while time.time() < stop_at[0]: must("/merge")
+@guard
+def still(n):
+    while time.time() < stop_at[0]: must("/query", b"SELECT count() FROM events"); must("/stats"); done["asked"] += 2; time.sleep(.01)
+crew = [threading.Thread(target=f, args=(n,)) for f, k in ((press, 250), (merge, 1), (still, 4)) for n in range(k)]
+for t in crew: t.start()
+for t in crew: t.join()
+assert not wrong, wrong[:3]
+assert set(codes) <= {200, 503} and 200 in codes, set(codes); assert must("/delete", b"user=899") == f"deleted {codes.count(200)}\n"
+late = []; t = threading.Thread(target=lambda: late.append(ask("/merge"))); t.start(); time.sleep(.02); stop(s); t.join(); assert late == [(200, "deleted 0\n")], late
 
 # Killed at any moment: all or nothing, and once it is gone, no trace.
 rnd = random.Random(4); all_there = none = half = 0; total = left["total"]; s = serve()

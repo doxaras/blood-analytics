@@ -300,6 +300,8 @@ pub fn read_index(dir: str, p: Packs, past: Past, props: u64) -> std.bytes.Bytes
     if p.index_len == 0 { return std.bytes.Bytes.new() }
     let index = std.sys.Fs.read(pak_path(dir, "index", p.gen))?
     if index.len() < p.index_len { fail DbError { what: "index.pak is ${index.len()} bytes, expected ${p.index_len}" } }
+    // It says where everything is, so a wrong one would change rows or stop the process.
+    if std.hash.crc32c(index.view_of()[0..p.index_len]) != p.index_crc { fail DbError { what: "index.pak is damaged" } }
     widen(index.view_of()[0..p.index_len], past.eras, props)
 }
 

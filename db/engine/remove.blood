@@ -46,11 +46,15 @@ pub fn Removal.parse(text: str, now: u64) -> Removal fails { DbError } {
     out
 }
 
-/// Blocks decoded at a time, rows that may wait for later blocks before they are written anyway, and
-/// rows per new block. Blocks overlap if too many wait, but memory stays bounded however late events
-/// arrived.
-@derive(Copy) struct Pace { blocks: u64, waiting: u64, full: u64 }
-const PACE: Pace = Pace { blocks: 64, waiting: 16000000, full: BLOCK }
+/// Rows decoded at a time, rows that may wait for later blocks before they are written anyway, and rows
+/// per new block. Blocks overlap if too many wait, but memory stays bounded however late events arrived.
+@derive(Copy) struct Pace { rows: u64, waiting: u64, full: u64 }
+
+/// The same number of bytes, whatever the number of properties.
+priv fn pace_for(props: u64) -> Pace {
+    let share = ROW * 1000 / (ROW + props * 4)
+    Pace { rows: 4000 * share, waiting: 16000 * share, full: BLOCK }
+}
 
 /// What one worker found: rows, rows to delete, whether all blocks were intact, and which texts of each
 /// property the other rows use.
@@ -134,12 +138,14 @@ priv fn staying(t: Table, b: u64, before: u64, users: UserSet, to: Vec<Vec<u32>>
 /// of the packed files. The caller must take `db.dict` and the rows anew: texts get other numbers.
 ///
 /// A failure leaves the database usable unless `broken` is set.
-pub fn Db.remove(mut db: Db, what: Removal) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } { remove_at(mut db, what, PACE)? }
+pub fn Db.remove(mut db: Db, what: Removal) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } { remove_at(mut db, what, pace_for(db.dict.names.len()))? }
 
 fn remove_at(mut db: Db, what: Removal, pace: Pace) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, DbError } {
     if db.broken { fail DbError { what: "an earlier write failed; reopen the database" } }
     if db.sealing > 0 { fail DbError { what: "a seal is running" } }
     if db.unlogged.len() > 0 { fail DbError { what: "there are texts without their rows" } }
+    // Before anything is changed.
+    let _ = read_index(db.dir, db.packs, db.past, db.dict.names.len())?
     // The logs hold rows and texts too, so they are packed first, and go.
     if db.mem.kind.len() > 0 || db.new_ids.len() > 0 || db.new_texts.len() > 0 || db.wal_len > 0 { seal_all(mut db)? }
     // Files that an earlier deletion failed to remove still hold what it deleted.
@@ -237,11 +243,11 @@ priv fn write_anew(dir: str, gen: u64, t: Table, before: u64, users: UserSet, to
     let waiting = with_props(empty_chunk(), props)
     let i: u64 = 0
     while i < order.len() {
-        let end = std.num.min(i + pace.blocks, order.len())
+        // By rows, as there may be very many short blocks, and each round sorts all rows that wait.
         let some = Vec.new<u64>()
-        for j in i..end { some.push(order[j].1) }
+        let n: u64 = 0
+        while i < order.len() && (some.len() == 0 || n < pace.rows) { some.push(order[i].1); n = n + block_rows(t, order[i].1); i = i + 1 }
         for c in std.tasks.par_map(some, { b => staying(t, b, before, users, to) }) { add_rows(mut waiting, c) }
-        i = end
         let all = sort_rows(waiting)
         let n = all.kind.len()
         // Rows up to where the next block starts are complete. They are written as full blocks.
